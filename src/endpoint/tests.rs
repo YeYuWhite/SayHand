@@ -91,13 +91,17 @@ fn multimodal_tools_use_each_endpoints_wire_format() {
     );
     assert_eq!(gemini["toolConfig"]["functionCallingConfig"]["mode"], "ANY");
     assert_eq!(gemini["generationConfig"]["maxOutputTokens"], 2048);
+    // Explicit service tiers are supported for OpenAI-compatible Chat Completions.
+    // Other wire protocols must not receive the OpenAI-specific parameter.
+    assert_eq!(chat["service_tier"], "fast");
+    assert!(messages.get("service_tier").is_none());
+    assert!(gemini.get("service_tier").is_none());
     for b in [&chat, &messages, &gemini] {
         for key in [
             "input",
             "instructions",
             "reasoning",
             "store",
-            "service_tier",
             "previous_response_id",
             "parallel_tool_calls",
         ] {
