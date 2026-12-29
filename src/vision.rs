@@ -20,6 +20,20 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
+/// Distinguish the configured speed from the server-provided value. A missing field is unknown,
+/// and must not be interpreted as confirmation of priority service.
+fn service_tier_evidence(response: &Value, configured: &str) -> Value {
+    json!({"configured": configured, "reported": response.get("service_tier").and_then(Value::as_str)})
+}
+
+#[cfg(test)]
+#[test]
+fn service_tier_evidence_never_substitutes_configured_value() {
+    assert_eq!(service_tier_evidence(&json!({}), "fast"), json!({"configured": "fast", "reported": null}));
+    assert_eq!(service_tier_evidence(&json!({"service_tier": "default"}), "fast"), json!({"configured": "fast", "reported": "default"}));
+    assert_eq!(service_tier_evidence(&json!({"service_tier": "priority"}), "default"), json!({"configured": "default", "reported": "priority"}));
+}
+
 pub enum ModelEv {
     /// Target coordinates are known; the rest of the arguments may still be streaming.
     Aim { x: i32, y: i32 },
@@ -732,7 +746,8 @@ impl Vision {
                     let (u, worth) = (&r["usage"], token_cost(&self.provider.model, &self.provider.price, paid, &r["usage"]));
                     let usd = if self.auth.plan().is_some() { 0.0 } else { worth };
                     let usage = json!({"in": u["input_tokens"], "cached": u["input_tokens_details"]["cached_tokens"], "written": u["input_tokens_details"]["cache_write_tokens"],
-                        "out": u["output_tokens"], "thought": u["output_tokens_details"]["reasoning_tokens"], "kb": kb, "encoded_ms": encoded, "headers_ms": headers, "server_ms": server});
+                        "out": u["output_tokens"], "thought": u["output_tokens_details"]["reasoning_tokens"], "kb": kb, "encoded_ms": encoded, "headers_ms": headers, "server_ms": server,
+                        "service_tier_evidence": service_tier_evidence(r, &self.provider.tier)});
                     if let Some(h) = hold.take() {
                         let mut info = json!({"model": self.provider.model, "tier": tier, "usage": usage});
                         if self.auth.plan().is_some() {
