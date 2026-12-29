@@ -84,10 +84,29 @@ impl App {
         self.hidden.load(Ordering::Relaxed)
     }
 
+    /// A cheap snapshot for the settings page, without rereading credentials or replacing its form.
+    pub fn status(&self) -> serde_json::Value {
+        let running = self.running();
+        let face = self.face.lock().unwrap();
+        serde_json::json!({
+            "running": running,
+            "paused": !running || !face.open,
+            "hidden": self.hidden(),
+            "listening": face.mic,
+            "offline": face.lost,
+        })
+    }
+
     /// Only the ball: everything else goes on as before.
     pub fn hide(&self, yes: bool) {
         self.hidden.store(yes, Ordering::Relaxed);
         self.ball.hide(yes);
+    }
+
+    /// Restore a deliberately hidden or not-yet-started status island from settings.
+    pub fn show_status(&self) {
+        self.hide(false);
+        self.changed(false);
     }
 
     /// The user sends the ball away. Nobody is listened to by something they cannot see, so that comes to an end first.
@@ -211,6 +230,7 @@ impl App {
     /// The first steps are done, or the user has closed the window: from now on the program works with what there is. `from`: the ball comes
     /// out of the window, see `Ball::from`.
     pub fn guided(&self, from: Option<((f32, f32), f32)>) {
+        self.hide(false);
         if !self.guiding.swap(false, Ordering::Relaxed) {
             return;
         }
@@ -229,6 +249,7 @@ impl App {
     }
 
     pub fn first_account(&self) {
+        self.hide(false);
         self.fresh.store(true, Ordering::Relaxed);
     }
 

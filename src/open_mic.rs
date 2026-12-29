@@ -185,9 +185,13 @@ impl Agent {
 
     /// Somebody speaks, or what they said is on its way; or that is over.
     pub(super) fn on_coming(&mut self, more: bool) {
+        let finishing = self.task.open;
         self.coming = more;
         self.task.open = more && !self.task.heard.is_empty();
         if !more {
+            if finishing && self.cfg.handsfree() && self.open_mic() && Instant::now() >= self.deaf_until && !self.task.heard.is_empty() {
+                self.on_decision(1.0, 1.0);
+            }
             return;
         }
         let now = Instant::now();
@@ -220,6 +224,14 @@ impl Agent {
         self.monitor.heard(&format!("{}{text}", between.trim_matches('\n')), Instant::now());
         self.take_down(&format!("{between}{text}"), began, ended, since_audio.as_millis() as u64);
         self.task.open = more;
+        // This is an explicit dictation mode: a completed utterance is a command.
+        // It uses the same decision path as Live, including confirmation and stop handling.
+        if self.cfg.handsfree() {
+            if !more {
+                self.on_decision(1.0, 1.0);
+            }
+            return;
+        }
         // it is in the hands of whoever is at work, who sees it at the next look: the pause is long enough by the time the words are here
         if self.open() && self.confirm.is_none() && self.paused.is_none() {
             self.monitor.for_us = Some(true);

@@ -48,6 +48,8 @@ const GO: u32 = WM_APP + 3;
 /// If the page is not there by then, the window is shown without it.
 const LATE: usize = 1;
 const LATE_MS: u32 = 1500;
+/// Keep the visible status current without resending settings or credentials.
+const STATUS: usize = 2;
 
 const HTML: &str = include_str!("../assets/settings.html");
 
@@ -421,6 +423,34 @@ impl Window {
                     }
                 });
             }
+            "save-custom" => {
+                let form = serde_json::from_value::<crate::accounts::CustomAccount>(m["form"].clone());
+                let result = form.map_err(|_| t("请检查第三方 API 表单", "Check the third-party API form").to_string()).and_then(|form| self.app.accounts().save_custom(form));
+                match result {
+                    Ok(()) => {
+                        self.app.hide(false);
+                        let first = !self.app.running();
+                        let reply = connected(&self.app, &self.mics.clone().unwrap_or_default(), "custom", first);
+                        self.say(&reply);
+                    }
+                    Err(why) => self.say(&json!({"say": "failed", "why": why})),
+                }
+            }
+            "test-custom" => {
+                let form = serde_json::from_value::<crate::accounts::CustomAccount>(m["form"].clone());
+                let (app, speech) = (self.app.clone(), m["speech"] == true);
+                self.later(async move {
+                    let result = match form {
+                        Ok(form) => app.accounts().test_custom(form, speech).await,
+                        Err(_) => Err(t("请检查第三方 API 表单", "Check the third-party API form").into()),
+                    };
+                    match result {
+                        Ok(result) => json!({"say": "custom-tested", "result": result}),
+                        Err(why) => json!({"say": "custom-tested", "result": {"ok": false, "why": why, "speech": speech}}),
+                    }
+                });
+            }
+            "show-status" => { self.app.show_status(); self.state(); }
             "login" => {
                 if let Some(login) = self.login.take() {
                     login.abort();
@@ -560,6 +590,7 @@ fn state_of(app: &App, mics: &[String]) -> Value {
     let mut s = app.accounts().state(mics);
     s["first"] = app.guiding().into();
     s["page"] = (*WANTED.lock().unwrap()).into();
+    s["status"] = app.status();
     s
 }
 
@@ -624,6 +655,11 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             let _ = ShowWindow(h, SW_SHOW);
             with(&mut |x| x.appear());
         },
+        WM_TIMER if w.0 == STATUS => with(&mut |x| {
+            if x.ready {
+                x.say(&json!({"say": "status", "status": x.app.status()}));
+            }
+        }),
         WM_SIZE => with(&mut |x| x.fill()),
         WM_SETFOCUS => with(&mut |x| x.focus()),
         WM_MOVE => with(&mut |x| drop(unsafe { x.controller.NotifyParentWindowPositionChanged() })),
@@ -711,6 +747,7 @@ fn inside(app: Arc<App>) -> Result<()> {
     }
     let hwnd = frame()?;
     unsafe { SetTimer(Some(hwnd), LATE, LATE_MS, None) };
+    unsafe { SetTimer(Some(hwnd), STATUS, LATE_MS, None) };
     let made = page(hwnd);
     let (controller, web) = match made {
         Ok(x) => x,

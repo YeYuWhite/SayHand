@@ -1,4 +1,5 @@
 use crate::key::Key;
+use crate::endpoint::Endpoint;
 use crate::prompts::{LIVE, read_text};
 use anyhow::{Result, bail};
 use serde::Deserialize;
@@ -98,7 +99,7 @@ section!(Memory { keep_days: u32 = 7 });
 section!(Hotkeys { toggle: String = "ctrl+alt+shift+f9".into(), confirm: String = "ctrl+alt+shift+enter".into(), talk: String = "f8".into() });
 section!(Audio { microphone: String = String::new() });
 section!(Mouse { size: u32 = 20, rest_s: f64 = 4.0, speed: Speed = Speed::Fast, still_ms: u64 = 50, patience_ms: u64 = 2000, stroke_ms: u64 = 60 });
-section!(Model { provider: String = OPENAI.into(), session: bool = true, quick: bool = true, film: bool = true, max_parallel: usize = 3, hedge_ms: u64 = 2500 });
+section!(Model { provider: String = OPENAI.into(), custom_provider: String = String::new(), session: bool = true, quick: bool = true, film: bool = true, max_parallel: usize = 3, hedge_ms: u64 = 2500 });
 
 // USD per 1M tokens of a model the program does not know; all 0: its own table counts.
 section!(Price { input: f64 = 0.0, cached: f64 = 0.0, written: f64 = 0.0, output: f64 = 0.0 });
@@ -108,6 +109,8 @@ pub const OPENAI: &str = "openai";
 /// What listens all the time when OpenAI does it.
 pub const GPT_LIVE: &str = "gpt-live-1.2";
 pub const DEEPSEEK: &str = "deepseek";
+/// Always-on transcription followed by the selected desktop model; no cloud Live session.
+pub const TRANSCRIBE: &str = "transcribe";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Api {
@@ -142,6 +145,10 @@ const DEEPSEEK_URL: &str = "https://api.deepseek.com";
 
 lines!(ProviderLines {
     api: String,
+    endpoint: Endpoint,
+    websocket: bool,
+    max_output_tokens: u32,
+    key_header: String,
     /// Only in files of an earlier version. It means nothing any more.
     #[allow(dead_code)]
     preset: String,
@@ -170,6 +177,10 @@ lines!(ProviderLines {
 pub struct Provider {
     pub name: String,
     pub api: Api,
+    pub endpoint: Endpoint,
+    pub websocket: bool,
+    pub max_output_tokens: Option<u32>,
+    pub key_header: Option<String>,
     pub auth: AuthMode,
     pub model: String,
     pub effort: String,
@@ -206,7 +217,14 @@ pub struct Provider {
 
 /// Where a part of an API is, whether the address was written with a slash at its end or not.
 pub fn at(url: &str, path: &str) -> String {
-    format!("{}/{path}", url.trim_end_matches('/'))
+    crate::endpoint::at(url, path)
+}
+
+/// Default local credential slots for named custom providers are isolated by name and endpoint.
+pub fn custom_key_env(name: &str, url: &str) -> String {
+    let identity = format!("{}\n{}", name.trim().to_ascii_lowercase(), url.trim().trim_end_matches('/'));
+    let id: String = crate::wincrypt::sha256(identity.as_bytes())[..16].iter().map(|b| format!("{b:02X}")).collect();
+    format!("SAYHAND_CUSTOM_{id}_API_KEY")
 }
 
 impl Provider {
@@ -215,11 +233,11 @@ impl Provider {
         let s = String::from;
         match api {
             Api::OpenAi => Self {
-                name: s(OPENAI), api, auth: AuthMode::ApiKey, model: s("gpt-6.1-terra"), effort: s("none"), think: s("medium"), tier: s("fast"), small_height: 600, halves: false, show_press: false, second_look: false, ahead: false, twice: false, plain_after_ms: 0, keep_tokens: 32_000,
+                name: s(OPENAI), api, endpoint: Endpoint::Responses, websocket: true, max_output_tokens: None, key_header: None, auth: AuthMode::ApiKey, model: s("gpt-6.1-terra"), effort: s("none"), think: s("medium"), tier: s("fast"), small_height: 600, halves: false, show_press: false, second_look: false, ahead: false, twice: false, plain_after_ms: 0, keep_tokens: 32_000,
                 url: s(OPENAI_URL), key_env: s("OPENAI_API_KEY"), live: String::new(), transcribe: s(OPENAI), price: Price::default(), loose: Arc::default(),
             },
             Api::DeepSeek => Self {
-                name: s(DEEPSEEK), api, auth: AuthMode::ApiKey, model: s("deepseek-flash"), effort: s("none"), think: s("high"), tier: String::new(), small_height: 0, halves: false, show_press: true, second_look: true, ahead: true, twice: true, plain_after_ms: 4000, keep_tokens: 48_000,
+                name: s(DEEPSEEK), api, endpoint: Endpoint::Responses, websocket: false, max_output_tokens: None, key_header: None, auth: AuthMode::ApiKey, model: s("deepseek-flash"), effort: s("none"), think: s("high"), tier: String::new(), small_height: 0, halves: false, show_press: true, second_look: true, ahead: true, twice: true, plain_after_ms: 4000, keep_tokens: 48_000,
                 url: s(DEEPSEEK_URL), key_env: s("DEEPSEEK_API_KEY"), live: String::new(), transcribe: s(DEEPSEEK), price: Price::default(), loose: Arc::default(),
             },
         }
@@ -232,7 +250,7 @@ impl Provider {
     /// The address at which DeepSeek keeps to the functions as they are described; at the usual one it is free to write something else. There is
     /// nothing else at this address: no list of models and no speech.
     pub fn strict(&self) -> Option<String> {
-        let official = self.api == Api::DeepSeek && self.url.trim_end_matches('/') == DEEPSEEK_URL;
+        let official = self.api == Api::DeepSeek && self.endpoint == Endpoint::Responses && self.url.trim_end_matches('/') == DEEPSEEK_URL;
         (official && !self.loose.load(Ordering::Relaxed)).then(|| at(DEEPSEEK_URL, "beta/responses"))
     }
 
@@ -355,6 +373,19 @@ impl Config {
         Self::parse(include_str!("../defaults/settings.toml"), None).and_then(|c| c.settle(None)).expect("the settings that come with the program")
     }
 
+    /// Validate edited settings before replacing the user's file.
+    pub fn from_text(text: &str) -> Result<Self, String> {
+        Self::parse(text, None)?.settle(None)
+    }
+
+    pub fn typing_only(&self) -> bool {
+        self.provider.live.is_empty() && self.provider.transcribe.trim().is_empty()
+    }
+
+    pub fn custom_providers(&self) -> Vec<Provider> {
+        self.providers.keys().filter(|name| Api::named(name).is_none()).filter_map(|name| self.named(name).ok()).collect()
+    }
+
     /// `provider`, `auth`: what the command line says, whatever is in the file.
     pub fn load(path: &Path, provider: Option<&str>, auth: Option<AuthMode>) -> Result<Self> {
         let text = read_text(path)?;
@@ -410,14 +441,22 @@ impl Config {
         if own && (name.eq_ignore_ascii_case(LIVE) || name.is_empty() || name.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|', '.'])) {
             return Err(format!("[provider.{name}]：名称不能用作文件夹名（对应 prompts/<name>/）"));
         }
+        let url = l.url.clone().unwrap_or_else(|| base.url.clone()).trim().to_string();
+        let endpoint = l.endpoint.or_else(|| Endpoint::from_url(&url)).unwrap_or_default();
+        let official_openai = api == Api::OpenAi && endpoint == Endpoint::Responses && url.trim_end_matches('/') == OPENAI_URL;
+        let key_env = l.key_env.unwrap_or_else(|| if own { custom_key_env(name, &url) } else { base.key_env });
         Ok(Provider {
             name: if own { found.map_or(name, |f| f.0).trim().into() } else { api.name().into() },
             api,
+            endpoint,
+            websocket: l.websocket.unwrap_or(official_openai),
+            max_output_tokens: l.max_output_tokens,
+            key_header: l.key_header.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
             auth: l.auth.unwrap_or(base.auth),
             model: l.model.unwrap_or(base.model),
             effort: l.effort.unwrap_or(base.effort),
             think: l.think.unwrap_or(base.think),
-            tier: l.tier.unwrap_or(base.tier),
+            tier: l.tier.unwrap_or(if official_openai { base.tier } else { String::new() }),
             small_height: l.small_height.unwrap_or(base.small_height),
             halves: l.halves.unwrap_or(base.halves),
             show_press: l.show_press.unwrap_or(base.show_press),
@@ -426,8 +465,8 @@ impl Config {
             twice: l.twice.unwrap_or(base.twice) && api == Api::DeepSeek,
             plain_after_ms: if api == Api::DeepSeek { l.plain_after_ms.unwrap_or(base.plain_after_ms) } else { 0 },
             keep_tokens: l.keep_tokens.unwrap_or(base.keep_tokens),
-            url: l.url.unwrap_or(base.url),
-            key_env: l.key_env.unwrap_or(base.key_env),
+            url,
+            key_env,
             live: l.live.unwrap_or(base.live).trim().into(),
             transcribe: l.transcribe.unwrap_or(base.transcribe),
             price: l.price.unwrap_or(base.price),
@@ -437,7 +476,11 @@ impl Config {
 
     /// The microphone is always open, and what is said is written down by the transcription service at every pause.
     pub fn hears_all(&self) -> bool {
-        self.provider.live.eq_ignore_ascii_case(DEEPSEEK)
+        self.handsfree() || self.provider.live.eq_ignore_ascii_case(DEEPSEEK)
+    }
+
+    pub fn handsfree(&self) -> bool {
+        self.provider.live.eq_ignore_ascii_case(TRANSCRIBE)
     }
 
     /// Every sentence comes as a whole and is meant for us: with a key held, or typed.
@@ -451,7 +494,10 @@ impl Config {
             return None;
         }
         let l = &self.live;
-        let home = if self.provider.api == Api::OpenAi { self.provider.clone() } else { self.named(OPENAI).unwrap_or_default() };
+        let compatible = |p: &Provider| p.api == Api::OpenAi && matches!(p.endpoint, Endpoint::Responses | Endpoint::ChatCompletions);
+        let home = if compatible(&self.provider) { self.provider.clone() } else {
+            self.named(OPENAI).ok().filter(compatible).unwrap_or_default()
+        };
         (!self.provider.live.is_empty()).then(|| Live {
             model: self.provider.live.clone(),
             watch: l.watch,
@@ -468,12 +514,17 @@ impl Config {
         let name = self.provider.transcribe.trim();
         let api = Api::named(name).ok_or_else(|| format!("[provider.{}] transcribe = \"{name}\" 不支持，可用：{OPENAI}、{DEEPSEEK}", self.provider.name))?;
         let l = self.transcribe.iter().find(|(n, _)| n.trim().eq_ignore_ascii_case(name)).map(|(_, l)| l.clone()).unwrap_or_default();
-        let home = if self.provider.api == api { self.provider.clone() } else { self.named(api.name())? };
-        let (model, usd, streaming) = if api == Api::OpenAi { ("gpt-transcribe", 0.27, "gpt-live-transcribe") } else { ("asr", 0.058, "") };
+        let speech = |p: &Provider| matches!(p.endpoint, Endpoint::Responses | Endpoint::ChatCompletions);
+        let home = if self.provider.api == api && speech(&self.provider) { self.provider.clone() } else {
+            let p = self.named(api.name())?;
+            if speech(&p) { p } else { Provider::of(api) }
+        };
+        let url = l.url.unwrap_or(home.url);
+        let (model, usd, streaming) = if api == Api::OpenAi { ("gpt-transcribe", 0.27, if at(&url, "models") == at(OPENAI_URL, "models") { "gpt-live-transcribe" } else { "" }) } else { ("asr", 0.058, "") };
         Ok(Transcribe {
             api,
             model: l.model.unwrap_or(model.into()),
-            url: l.url.unwrap_or(home.url),
+            url,
             key_env: l.key_env.unwrap_or(home.key_env),
             languages: l.languages.unwrap_or_default(),
             keywords: l.keywords.unwrap_or_default(),
@@ -486,26 +537,40 @@ impl Config {
 
     /// What can be read, but cannot work.
     fn check(&self) -> Result<(), String> {
-        let (b, live, transcriber) = (&self.provider, self.duplex(), self.transcriber()?);
+        let (b, live) = (&self.provider, self.duplex());
+        let transcriber = if self.typing_only() { None } else { Some(self.transcriber()?) };
         let section = format!("[provider.{}]", b.name);
-        if self.hears_all() && b.api != Api::DeepSeek {
+        if b.live.eq_ignore_ascii_case(DEEPSEEK) && b.api != Api::DeepSeek {
             return Err(format!("{section} live = \"{DEEPSEEK}\" 需要 DeepSeek 的模型；OpenAI 可用 \"gpt-live-1.2\"，或设为 \"\" 按住说话"));
         }
         if let Some(n) = self.transcribe.keys().find(|n| Api::named(n).is_none()) {
             return Err(format!("[transcribe.{n}] 不支持，可用：{OPENAI}、{DEEPSEEK}"));
         }
-        for (place, url) in [(section.as_str(), &b.url), ("[live]", live.as_ref().map_or(&b.url, |l| &l.url)), ("[transcribe]", &transcriber.url)] {
-            if !(url.starts_with("https://") || url.starts_with("http://")) {
-                return Err(format!("{place} url 应以 https:// 或 http:// 开头，当前为 \"{url}\""));
-            }
+        for (place, url) in [(section.as_str(), Some(&b.url)), ("[live]", live.as_ref().map(|l| &l.url)), ("[transcribe]", transcriber.as_ref().map(|t| &t.url))].into_iter().filter_map(|(p, u)| u.map(|u| (p, u))) {
+            crate::endpoint::validate_url(url).map_err(|e| format!("{place} {e}"))?;
         }
         if b.model.trim().is_empty() {
             return Err(format!("{section} model 不能为空"));
         }
-        if b.auth == AuthMode::Chatgpt && (b.api != Api::OpenAi || b.url.trim_end_matches('/') != OPENAI_URL) {
+        if b.auth == AuthMode::Chatgpt && (b.api != Api::OpenAi || b.endpoint != Endpoint::Responses || b.url.trim_end_matches('/') != OPENAI_URL) {
             return Err(format!("{section} auth = \"chatgpt\" 只能用于 {OPENAI}，且 url 必须是 {OPENAI_URL}"));
         }
-        for (place, key) in [(section.as_str(), &b.key_env), ("[live]", live.as_ref().map_or(&b.key_env, |l| &l.key_env)), ("[transcribe]", &transcriber.key_env)] {
+        if b.websocket && b.endpoint != Endpoint::Responses {
+            return Err(format!("{section} websocket 只能用于 responses 端点"));
+        }
+        if b.max_output_tokens == Some(0) {
+            return Err(format!("{section} max_output_tokens 至少为 1"));
+        }
+        if let Some(header) = &b.key_header
+            && (reqwest::header::HeaderName::from_bytes(header.as_bytes()).is_err()
+                || matches!(header.to_ascii_lowercase().as_str(), "host" | "content-type" | "content-length" | "connection" | "transfer-encoding"))
+        {
+            return Err(format!("{section} key_header 应为有效的鉴权请求头名称"));
+        }
+        if b.websocket && b.key_header.is_some() {
+            return Err(format!("{section} key_header 需要 websocket = false"));
+        }
+        for (place, key) in [(section.as_str(), Some(&b.key_env)), ("[live]", live.as_ref().map(|l| &l.key_env)), ("[transcribe]", transcriber.as_ref().map(|t| &t.key_env))].into_iter().filter_map(|(p, k)| k.map(|k| (p, k))) {
             if key.is_empty() || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') || key.starts_with("sk") {
                 return Err(format!("{place} key_env 应为环境变量名，例如 \"{}\"，不能是 key 本身", Provider::of(b.api).key_env));
             }
@@ -669,12 +734,38 @@ pub fn with_line(own: &str, section: &str, key: &str, value: &str) -> Result<Str
     Ok(text)
 }
 
+/// Restore an optional field to its default while keeping the old line as a comment.
+pub fn without_line(own: &str, section: &str, key: &str) -> Result<String, String> {
+    let path: Vec<&str> = section.split('.').chain([key]).collect();
+    let mut lines: Vec<String> = own.lines().map(String::from).collect();
+    if let Some(e) = entries(own).iter().find(|e| e.on && e.path == path) {
+        lines[e.line] = format!("# {}", lines[e.line]);
+    }
+    let text = lines.join("\n") + "\n";
+    let table: Table = toml::from_str(&text).map_err(|_| "无法读取设置".to_string())?;
+    if path.iter().try_fold(Value::Table(table), |v, k| v.get(k).cloned()).is_some() {
+        return Err(format!("无法清除 [{section}] {key}，请在设置文件中手动修改"));
+    }
+    Ok(text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn read(text: &str) -> Result<Config, String> {
         Config::parse(text, None)?.settle(None)
+    }
+
+    #[test]
+    fn transcription_handsfree_is_independent_of_the_desktop_provider() {
+        let config = read("[model]\nprovider='gateway'\n[provider.gateway]\napi='openai'\nurl='https://example.test/v1'\nlive='transcribe'\n[transcribe.openai]\nurl='http://127.0.0.1:18768/v1'\nmodel='sensevoice-int8-zh-en'\nstreaming_model=''\n").unwrap();
+        assert!(config.handsfree() && config.hears_all() && !config.whole());
+        assert!(config.duplex().is_none(), "no Live URL or voice model is needed");
+        assert_eq!(config.transcriber().unwrap().model, "sensevoice-int8-zh-en");
+        assert!(read("[provider.openai]\nlive='transcribe'\ntranscribe=''").is_err());
+        assert!(read("[provider.openai]\nlive='deepseek'").is_err(), "the existing DeepSeek mode is still maker-specific");
+        assert!(read("[provider.openai]\ntranscribe=''").unwrap().typing_only());
     }
 
     /// What the file says is what counts without it: for each provider, for its listener and for whoever writes down speech.

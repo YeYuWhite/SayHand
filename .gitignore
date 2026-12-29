@@ -14,3 +14,4 @@
 *.log
 
 __pycache__/
+/tools/ui/node_modules/

@@ -108,12 +108,20 @@ fn form(fields: &[(&str, &str)], file: &[u8]) -> Vec<u8> {
 }
 
 /// Where this service is asked, and the fields that go along with the recording.
-fn request(to: &Transcribe) -> (String, Vec<(&str, &str)>) {
+fn request(to: &Transcribe) -> (String, Vec<(&str, String)>) {
     match to.api {
         Api::OpenAi => {
-            let mut fields = vec![("model", to.model.as_str())];
-            fields.extend(to.languages.iter().map(|l| ("languages[]", l.as_str())));
-            fields.extend(to.keywords.iter().map(|k| ("keywords[]", k.as_str())));
+            let mut fields = vec![("model", to.model.clone())];
+            if at(&to.url, "models") == at(crate::config::OPENAI_URL, "models") {
+                fields.extend(to.languages.iter().cloned().map(|l| ("languages[]", l)));
+                fields.extend(to.keywords.iter().cloned().map(|k| ("keywords[]", k)));
+            } else {
+                if to.languages.len() == 1 { fields.push(("language", to.languages[0].clone())); }
+                let mut hints = vec![];
+                if to.languages.len() > 1 { hints.push(format!("Languages: {}.", to.languages.join(", "))); }
+                if !to.keywords.is_empty() { hints.push(to.keywords.join(", ")); }
+                if !hints.is_empty() { fields.push(("prompt", hints.join(" "))); }
+            }
             (at(&to.url, "audio/transcriptions"), fields)
         }
         // nothing can be chosen there
@@ -201,6 +209,7 @@ impl Transcriber {
 
     async fn one(&self, sound: &[i16], ledger: &Ledger) -> Result<String> {
         let (url, fields) = request(&self.to);
+        let fields: Vec<_> = fields.iter().map(|(k, v)| (*k, v.as_str())).collect();
         let body = bytes::Bytes::from(form(&fields, &wav(sound)));
         let ask = async || -> Result<(reqwest::StatusCode, String)> {
             let r = self.http.post(&url).header("Authorization", self.key.bearer()).header("Content-Type", format!("multipart/form-data; boundary={BOUNDARY}")).body(body.clone()).send();
@@ -375,9 +384,24 @@ pub mod tests {
         assert_eq!(s.write_down(&speech(1.0), &d.ledger, &d.log).await.unwrap(), "打开记事本");
         let q = got.recv().await.unwrap();
         assert!(q.head.starts_with("post /audio/transcriptions "), "{}", q.head);
-        for part in ["name=\"model\"\r\n\r\nm1\r\n", "name=\"languages[]\"\r\n\r\nzh\r\n", "name=\"languages[]\"\r\n\r\nen\r\n", "name=\"keywords[]\"\r\n\r\n记事本\r\n"] {
+        for part in ["name=\"model\"\r\n\r\nm1\r\n", "name=\"prompt\"\r\n\r\nLanguages: zh, en. 记事本\r\n"] {
             assert!(q.fields.contains(part), "{part}: {}", q.fields);
         }
+    }
+
+    #[test]
+    fn third_party_transcription_uses_standard_fields_and_accepts_a_complete_url() {
+        let mut t = to(Api::OpenAi, "https://speech.example/v1/audio/transcriptions");
+        t.languages = vec!["zh".into()];
+        let (url, fields) = request(&t);
+        assert_eq!(url, "https://speech.example/v1/audio/transcriptions");
+        assert!(fields.contains(&("language", "zh".into())));
+        assert!(fields.contains(&("prompt", "记事本".into())));
+        assert!(!fields.iter().any(|(k, _)| k.ends_with("[]")));
+        t.url = crate::config::OPENAI_URL.into();
+        let (_, fields) = request(&t);
+        assert!(fields.contains(&("languages[]", "zh".into())));
+        assert!(fields.contains(&("keywords[]", "记事本".into())));
     }
 
     #[tokio::test]

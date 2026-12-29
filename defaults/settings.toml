@@ -49,9 +49,16 @@ transcribe = "deepseek"
 
 # Custom provider: any name, unset keys come from `api`. Its prompts are created in prompts/<name>/.
 # [provider.cheap]
-# api = "openai"                   # protocol: openai | deepseek
+# api = "openai"                   # prompt/default family: openai | deepseek
+# endpoint = "chat_completions"    # responses (default) | chat_completions | messages (Anthropic) | generate_content (Gemini)
+# url = "https://example.com/v1"   # base URL or full endpoint; keep the version/gateway prefix required by the service
+# key_env = "CUSTOM_API_KEY"       # put the key in this variable or .env, never in this file or URL
+# websocket = false               # default for third parties; true requires Responses WebSocket support
+# max_output_tokens = 8192        # optional output limit; messages uses 8192 if omitted
+# key_header = "api-key"           # optional: override the authentication header, e.g. Azure; HTTP only
 # model = "gpt-6-luna"
 # price = { input = 0.1, cached = 0.01, written = 0.125, output = 0.5 }   # USD per 1M tokens, for unknown models
+# More examples and speech configuration: docs/third-party-api.md in the source repository.
 
 [live]                             # used when `live` is set
 watch = false                      # true: stream the screen to Live as well, USD 0.02 per minute more

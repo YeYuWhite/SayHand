@@ -57,6 +57,9 @@ impl Key {
 pub struct Safe(PathBuf);
 
 impl Safe {
+    #[cfg(test)]
+    pub fn at(folder: PathBuf) -> Self { Self(folder) }
+
     pub fn usual() -> Option<Self> {
         Some(Self(PathBuf::from(std::env::var_os("USERPROFILE")?).join(concat!(".", env!("CARGO_PKG_NAME")))))
     }

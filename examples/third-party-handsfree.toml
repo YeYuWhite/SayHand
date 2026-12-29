@@ -1,0 +1,25 @@
+# Copy to settings.toml and replace the URL and vision/tool-capable model.
+# Store keys through Settings, environment variables, or an adjacent .env.
+# Start the compatible local transcription service separately before SayHand.
+[model]
+provider = "thirdparty"
+
+[provider.thirdparty]
+api = "openai"
+endpoint = "responses"
+url = "https://example.com/v1"
+model = "YOUR_VISION_MODEL"
+key_env = "THIRD_PARTY_API_KEY"
+websocket = false
+effort = "low"
+think = "low"
+live = "transcribe"
+transcribe = "openai"
+
+[transcribe.openai]
+url = "http://127.0.0.1:18768/v1"
+model = "sensevoice-int8-zh-en"
+key_env = "SPEECH_API_KEY"
+streaming_model = ""
+languages = ["zh"]
+usd_per_hour = 0

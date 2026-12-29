@@ -1,15 +1,53 @@
 //! What the settings window shows and changes: the accounts, which of them is used, and how the user is heard. Everything else is in the
 //! settings file. Keys are kept apart from it, see `key::Safe`, and so is what is known about the user, see `memory`.
-use crate::config::{Api, AuthMode, Config, DEEPSEEK, FAST, GPT_LIVE, Lang, OPENAI, Provider, STANDARD, Speed, with_line};
+use crate::config::{Api, AuthMode, Config, DEEPSEEK, FAST, GPT_LIVE, Lang, OPENAI, Provider, STANDARD, Speed, TRANSCRIBE, with_line, without_line};
 use crate::key::{Key, Safe};
 use crate::memory::{self, Memory};
 use crate::prompts::{Home, read_text, write_text};
 use crate::ui::t;
 use crate::{chatgpt, keys};
+use crate::endpoint::{self, Endpoint};
 use anyhow::{Context, Result, anyhow};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
+use serde::Deserialize;
 use std::time::Duration;
+
+const CUSTOM: &str = "thirdparty";
+
+/// Keys arrive only from the local settings form. Never derive Debug or return them to the page.
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CustomAccount {
+    pub name: String,
+    pub endpoint: Option<Endpoint>,
+    pub url: String,
+    pub model: String,
+    pub key: String,
+    pub key_header: String,
+    pub max_output_tokens: Option<u32>,
+    pub effort: String,
+    pub tier: String,
+    pub speech_mode: String,
+    pub speech_model: String,
+    pub speech_url: String,
+    pub speech_key: String,
+}
+
+impl Default for CustomAccount {
+    fn default() -> Self {
+        Self { name: CUSTOM.into(), endpoint: Some(Endpoint::ChatCompletions), url: String::new(), model: String::new(), key: String::new(), key_header: String::new(), max_output_tokens: Some(8192), effort: String::new(), tier: String::new(), speech_mode: "off".into(), speech_model: String::new(), speech_url: String::new(), speech_key: String::new() }
+    }
+}
+
+fn custom(cfg: &Config) -> Option<Provider> {
+    if Api::named(&cfg.provider.name).is_none() { Some(cfg.provider.clone()) }
+    else { cfg.named(&cfg.model.custom_provider).ok().or_else(|| cfg.custom_providers().into_iter().next()) }
+}
+
+fn active(cfg: &Config) -> &'static str {
+    if Api::named(&cfg.provider.name).is_none() { "custom" } else if cfg.provider.api == Api::DeepSeek { "deepseek" } else { "gpt" }
+}
 
 /// The accounts, as the page of the window calls them.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -141,6 +179,9 @@ fn hear_with(who: Who) -> Lines {
 
 /// Whether the microphone is always open, for every provider there is: whoever changes the model goes on talking as before.
 fn talk(always: bool, cfg: &Config) -> Lines {
+    if active(cfg) == "custom" {
+        return vec![(format!("provider.{}", cfg.provider.name), "live", text(if always { TRANSCRIBE } else { "" }))];
+    }
     let own = Some(cfg.provider.name.as_str()).filter(|n| Api::named(n).is_none());
     let one = |name: &str| {
         let p = cfg.named(name).ok()?;
@@ -162,6 +203,7 @@ fn chosen(id: &str, value: &str, cfg: &Config) -> Option<Lines> {
     Some(match (id, value) {
         ("use", "gpt") => line("model", "provider", OPENAI),
         ("use", "deepseek") => line("model", "provider", DEEPSEEK),
+        ("use", "custom") => line("model", "provider", &custom(cfg)?.name),
         ("voice", _) => hear_with(Who::named(value).filter(|w| *w != Who::Plan)?),
         // only OpenAI has two speeds
         ("speed", "fast" | "normal") => line(&format!("provider.{}", gpt(cfg)), "tier", if value == "fast" { FAST } else { STANDARD }),
@@ -220,6 +262,18 @@ impl Accounts {
         let has = Has::of(&cfg);
         let openai = cfg.named(OPENAI).unwrap_or_default();
         let account = needs(&openai);
+        let own = custom(&cfg);
+        let custom_has_key = own.as_ref().is_some_and(|p| cfg.key(&p.key_env).is_ok());
+        let speech = own.as_ref().filter(|p| !p.transcribe.is_empty()).and_then(|p| {
+            let mut cfg = cfg.clone();
+            cfg.provider = p.clone();
+            cfg.transcriber().ok()
+        });
+        let custom_state = match &own {
+            Some(p) => json!({"name": p.name, "endpoint": p.endpoint.name(), "url": p.url, "model": p.model, "effort": p.effort, "tier": p.tier, "speech_mode": if p.live == TRANSCRIBE { "open" } else if p.transcribe.is_empty() { "off" } else { "key" }, "key_present": custom_has_key && p.key_env == crate::config::custom_key_env(&p.name, &p.url), "key_header": p.key_header.as_deref().unwrap_or(""), "max_output_tokens": p.max_output_tokens,
+                "speech_model": speech.as_ref().map_or("", |t| t.model.as_str()), "speech_url": speech.as_ref().map_or("", |t| t.url.as_str()), "speech_key_present": speech.as_ref().is_some_and(|t| cfg.key(&t.key_env).is_ok())}),
+            None => json!({"name": CUSTOM, "endpoint": "chat_completions", "url": "", "model": "", "effort": "", "tier": "", "speech_mode": "off", "key_present": false, "key_header": "", "max_output_tokens": 8192, "speech_model": "", "speech_url": "", "speech_key_present": false}),
+        };
         let gives = |id: &str, name: &str, value: &str, options: [[&str; 2]; 2]| json!({"id": id, "name": name, "value": value, "options": options});
         // what comes of it with the accounts there are
         let mut now = cfg.provider.clone();
@@ -227,17 +281,19 @@ impl Accounts {
         let mic = &cfg.audio.microphone;
         // the settings may name only a part of it
         let mic = mics.iter().find(|m| !mic.is_empty() && m.to_lowercase().contains(&mic.to_lowercase())).unwrap_or(mic);
-        let mut rows = vec![gives("use", "model", if cfg.provider.api == Api::DeepSeek { "deepseek" } else { "gpt" }, [["gpt", "GPT"], ["deepseek", "DeepSeek"]])];
-        if cfg.provider.api == Api::OpenAi {
+        let mut rows = vec![json!({"id": "use", "name": "model", "value": active(&cfg), "options": [["gpt", "GPT"], ["deepseek", "DeepSeek"], ["custom", "thirdParty"]]})];
+        if active(&cfg) != "custom" && cfg.provider.api == Api::OpenAi && !cfg.provider.tier.is_empty() {
             rows.push(gives("speed", "speed", if [FAST, "priority"].contains(&cfg.provider.tier.as_str()) { "fast" } else { "normal" }, [["normal", "normal"], ["fast", "quick"]]));
         }
         rows.push(gives("pointer", "pointer", if cfg.mouse.speed == Speed::Slow { "slow" } else { "fast" }, [["slow", "slow"], ["fast", "fast"]]));
         json!({
-            "use": if cfg.provider.api == Api::DeepSeek { "deepseek" } else { "gpt" },
+            "use": active(&cfg),
             "gpt": account.name(),
             "registered": chatgpt::registered(),
             "voice": voice(&openai, has).map_or("", Who::name),
-            "acc": {"deepseek": has.deepseek, "plan": has.plan, "api": has.api},
+            "acc": {"deepseek": has.deepseek, "plan": has.plan, "api": has.api, "custom": custom_has_key},
+            "custom": custom_state,
+            "custom_profiles": cfg.custom_providers().iter().map(|p| &p.name).collect::<Vec<_>>(),
             "lang": cfg.lang().name(),
             "rows": rows,
             "talk": {
@@ -246,6 +302,11 @@ impl Accounts {
                 "needs": if needs(&cfg.provider) == Who::Plan && !has.api { "api" } else { "" },
                 "key": cfg.hotkeys.talk, "name": keys::pretty(&cfg.hotkeys.talk),
                 "mic": mic, "mics": mics,
+                "typing_only": cfg.typing_only(),
+                "transcription": cfg.hears_all(),
+                "cloud_live": cfg.duplex().is_some(),
+                "speech_configured": cfg.transcriber().ok().is_some_and(|t| !cfg.typing_only() && cfg.key(&t.key_env).is_ok()),
+                "local_speech": cfg.transcriber().ok().is_some_and(|t| reqwest::Url::parse(&t.url).ok().is_some_and(|u| matches!(u.host_str(), Some("127.0.0.1" | "localhost" | "::1")))),
             },
             "prefs": {"lines": memory::lines(&self.preferences()).collect::<Vec<_>>(), "most": memory::MOST, "log": Self::memory().is_ok_and(|m| m.any())},
         })
@@ -277,10 +338,28 @@ impl Accounts {
         for (section, key, value) in lines {
             all = with_line(&all, &section, key, &value).map_err(anyhow::Error::msg)?;
         }
+        Config::from_text(&all).map_err(anyhow::Error::msg)?;
         write_text(&path, &all)
     }
 
     pub fn set(&self, id: &str, value: &str) -> Result<()> {
+        if id == "custom-profile" {
+            let cfg = self.config();
+            let own = cfg.custom_providers().into_iter().find(|p| p.name == value).context("第三方配置不存在")?;
+            cfg.key(&own.key_env).context("请先为该配置填写 API Key")?;
+            return self.write(vec![("model".into(), "provider", text(value)), ("model".into(), "custom_provider", text(value))]);
+        }
+        if id == "use" && value == "custom" {
+            let cfg = self.config();
+            let own = custom(&cfg).context("请先配置第三方 API")?;
+            cfg.key(&own.key_env).context("请先为第三方 API 填写 Key")?;
+        }
+        if id == "mode" && value == "open" && active(&self.config()) == "custom" {
+            let cfg = self.config();
+            if cfg.typing_only() || cfg.transcriber().ok().is_none_or(|t| cfg.key(&t.key_env).is_err()) {
+                return Err(anyhow!(t("请先在第三方 API 页面配置语音转写服务", "Configure speech transcription on the third-party API page first")));
+            }
+        }
         if id == "gpt" && let Some(who) = Who::named(value).filter(|w| *w != Who::DeepSeek) {
             return self.write(self.switch(who));
         }
@@ -299,7 +378,27 @@ impl Accounts {
     /// Everything as it was delivered, but whoever is connected stays, and so do who is used and the language.
     pub fn reset(&self) -> Result<()> {
         let cfg = self.config();
+        let original = read_text(&self.0.settings())?;
         self.0.restore()?;
+        if !cfg.custom_providers().is_empty() {
+            // Custom endpoints have no delivered defaults. Keep all profiles, even while an official account is selected.
+            let mut reset: toml::Table = toml::from_str(&read_text(&self.0.settings())?)?;
+            let before: toml::Table = toml::from_str(&original)?;
+            if let Some(providers) = before.get("provider").and_then(toml::Value::as_table) {
+                let target = reset.entry("provider").or_insert_with(|| toml::Value::Table(Default::default())).as_table_mut().context("provider table")?;
+                for p in cfg.custom_providers() {
+                    if let Some(value) = providers.get(&p.name) { target.insert(p.name, value.clone()); }
+                }
+            }
+            if let Some(value) = before.get("transcribe") { reset.insert("transcribe".into(), value.clone()); }
+            let reset = toml::to_string_pretty(&reset)?;
+            let remembered = custom(&cfg).map(|p| p.name).unwrap_or_default();
+            let reset = with_line(&reset, "model", "custom_provider", &text(&remembered)).map_err(anyhow::Error::msg)?;
+            write_text(&self.0.settings(), &reset)?;
+        }
+        if active(&cfg) == "custom" {
+            return self.write(vec![("model".into(), "provider", text(&cfg.provider.name)), ("app".into(), "language", text(cfg.app.language.name()))]);
+        }
         let mut l = use_it(needs(&cfg.provider));
         l.push(("app".into(), "language", text(cfg.app.language.name())));
         self.write(l)
@@ -347,6 +446,164 @@ impl Accounts {
         let r = client().ok()?.get(p.at("user/balance")).header("authorization", cfg.key(&p.key_env).ok()?.bearer()).send().await.ok()?;
         left(&serde_json::from_str(&r.text().await.ok()?).ok()?)
     }
+
+    /// Save locally and use this provider. This does not submit inference or claim the API was tested.
+    pub fn save_custom(&self, form: CustomAccount) -> Result<(), String> {
+        let safe = Safe::usual().ok_or_else(|| NO_HOME.to_string())?;
+        self.save_custom_in(form, &safe)
+    }
+
+    fn save_custom_in(&self, form: CustomAccount, safe: &Safe) -> Result<(), String> {
+        let (settings, key_env, speech_env) = self.custom_settings(&form, safe)?;
+        if !form.key.trim().is_empty() { safe.put(&key_env, &form.key).map_err(|_| t("无法安全保存 API Key", "Could not securely save the API key").to_string())?; }
+        if form.speech_mode != "off" && !form.speech_key.trim().is_empty() { safe.put(&speech_env, &form.speech_key).map_err(|_| t("无法安全保存语音 Key", "Could not securely save the speech key").to_string())?; }
+        write_text(&self.0.settings(), &settings).map_err(|_| t("无法写入设置文件", "Could not write settings").to_string())
+    }
+
+    /// Validate first. No credentials or files are changed by validation or connection tests.
+    fn custom_settings(&self, form: &CustomAccount, safe: &Safe) -> Result<(String, String, String), String> {
+        let name = form.name.trim();
+        if name.is_empty() || name.len() > 64 || Api::named(name).is_some() || !name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-')) {
+            return Err(t("第三方配置名称只能包含字母、数字、下划线和短横线", "Use letters, digits, underscores or hyphens for the provider name").into());
+        }
+        let url = form.url.trim();
+        endpoint::validate_url(url)?;
+        let model = form.model.trim();
+        if model.is_empty() { return Err(t("请填写支持图片和工具调用的模型名称", "Enter a model supporting images and tools").into()); }
+        let endpoint = form.endpoint.or_else(|| Endpoint::from_url(url)).unwrap_or(Endpoint::ChatCompletions);
+        let cfg = self.config();
+        let old = cfg.named(name).ok();
+        // Config table names compare case-insensitively. Reuse the canonical spelling.
+        let name = old.as_ref().map_or(name, |p| p.name.as_str());
+        if !matches!(form.tier.trim(), "" | "auto" | "default" | "priority" | "flex" | "fast")
+            || (!form.tier.trim().is_empty() && !matches!(endpoint, Endpoint::Responses | Endpoint::ChatCompletions)) {
+            return Err(t("该协议不支持所选服务层级", "Service tier is not supported by this protocol").into());
+        }
+        if form.key.trim().is_empty() && !old.as_ref().is_some_and(|p| p.url.trim_end_matches('/') == url.trim_end_matches('/')) {
+            return Err(t("新增或更改服务地址时，请重新填写 API Key", "Enter the API key when adding or changing the service URL").into());
+        }
+        let new_key_env = crate::config::custom_key_env(name, url);
+        let speech_env = new_key_env.replace("_API_KEY", "_SPEECH_KEY");
+        // Do not write to arbitrary names inherited from a hand-edited profile or the official API.
+        let key_env = new_key_env.as_str();
+        if form.key.trim().is_empty() && !old.as_ref().is_some_and(|p| p.key_env == key_env) {
+            return Err(t("请为此独立配置重新输入 API Key", "Re-enter the API key for this isolated profile").into());
+        }
+        if form.key.trim().is_empty() {
+            if safe.get(key_env).filter(|k| !k.is_empty()).is_none() && cfg.key(key_env).is_err() {
+                return Err(t("请填写 API Key", "Enter an API key").into());
+            }
+        } else {
+            Key::from(key_env, &form.key).map_err(|_| t(BAD_KEY.0, BAD_KEY.1).to_string())?;
+        }
+        let mut lines = vec![
+            ("model".into(), "provider", text(name)),
+            ("model".into(), "custom_provider", text(name)),
+            (format!("provider.{name}"), "api", text(old.as_ref().map_or(OPENAI, |p| p.api.name()))),
+            (format!("provider.{name}"), "auth", text("api_key")),
+            (format!("provider.{name}"), "endpoint", text(endpoint.name())),
+            (format!("provider.{name}"), "url", text(url)),
+            (format!("provider.{name}"), "model", text(model)),
+            (format!("provider.{name}"), "effort", text(form.effort.trim())),
+            (format!("provider.{name}"), "think", text(form.effort.trim())),
+            (format!("provider.{name}"), "key_env", text(key_env)),
+            (format!("provider.{name}"), "key_header", text(form.key_header.trim())),
+            (format!("provider.{name}"), "websocket", "false".into()),
+            (format!("provider.{name}"), "tier", text(form.tier.trim())),
+            (format!("provider.{name}"), "live", text(if form.speech_mode == "open" { TRANSCRIBE } else { "" })),
+            (format!("provider.{name}"), "transcribe", text(if form.speech_mode == "off" { "" } else { OPENAI })),
+        ];
+        if !matches!(form.speech_mode.as_str(), "off" | "key" | "open") {
+            return Err(t("未知的语音模式", "Unknown speech mode").into());
+        }
+        if form.speech_mode != "off" && form.speech_model.trim().is_empty() {
+            return Err(t("请填写语音转写模型；只用文字可选择关闭语音", "Enter a transcription model, or turn speech off to use typing").into());
+        }
+        if !matches!(form.effort.trim(), "" | "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max") {
+            return Err(t("未知的推理档位", "Unknown reasoning effort").into());
+        }
+        if let Some(n) = form.max_output_tokens { lines.push((format!("provider.{name}"), "max_output_tokens", n.to_string())); }
+        if form.speech_mode != "off" {
+            let speech_url = if form.speech_url.trim().is_empty() {
+                if !matches!(endpoint, Endpoint::Responses | Endpoint::ChatCompletions) {
+                    return Err(t("此协议需要单独填写语音转写地址", "Enter a separate speech transcription URL for this protocol").into());
+                }
+                url
+            } else { form.speech_url.trim() };
+            endpoint::validate_url(speech_url)?;
+            let speech_key_env = if !form.speech_key.trim().is_empty() {
+                Key::from(&speech_env, &form.speech_key).map_err(|_| t(BAD_KEY.0, BAD_KEY.1).to_string())?;
+                speech_env.as_str()
+            } else if speech_url.trim_end_matches('/') == url.trim_end_matches('/') { key_env }
+            else {
+                let previous = old.as_ref().and_then(|p| {
+                    let mut cfg = cfg.clone(); cfg.provider = p.clone(); cfg.transcriber().ok()
+                }).filter(|t| t.url.trim_end_matches('/') == speech_url.trim_end_matches('/'));
+                if !previous.as_ref().is_some_and(|t| safe.get(&t.key_env).is_some_and(|k| !k.is_empty()) || cfg.key(&t.key_env).is_ok()) {
+                    return Err(t("请填写独立语音服务的 API Key", "Enter the separate speech service's API key").into());
+                }
+                // Keep the existing credential name, including a local adapter's DPAPI key.
+                let previous = previous.unwrap();
+                lines.push(("transcribe.openai".into(), "key_env", text(&previous.key_env)));
+                ""
+            };
+            lines.extend([
+                ("transcribe.openai".into(), "url", text(speech_url)),
+                ("transcribe.openai".into(), "model", text(form.speech_model.trim())),
+                ("transcribe.openai".into(), "streaming_model", text("")),
+            ]);
+            if !speech_key_env.is_empty() {
+                lines.push(("transcribe.openai".into(), "key_env", text(speech_key_env)));
+            }
+        }
+        let mut settings = read_text(&self.0.settings()).map_err(|_| t("无法读取设置文件", "Could not read settings").to_string())?;
+        for (section, key, value) in lines { settings = with_line(&settings, &section, key, &value)?; }
+        if form.max_output_tokens.is_none() {
+            settings = without_line(&settings, &format!("provider.{name}"), "max_output_tokens")?;
+        }
+        Config::from_text(&settings)?;
+        Ok((settings, key_env.to_string(), speech_env))
+    }
+
+    pub async fn test_custom(&self, mut form: CustomAccount, speech: bool) -> Result<Value, String> {
+        if !speech {
+            form.speech_mode = "off".into();
+        }
+        let safe = Safe::usual().ok_or_else(|| NO_HOME.to_string())?;
+        let (settings, _, _) = self.custom_settings(&form, &safe)?;
+        let cfg = Config::from_text(&settings)?;
+        let (url, model, endpoint, header, key) = if speech {
+            let to = cfg.transcriber()?;
+            let input = if !form.speech_key.trim().is_empty() { &form.speech_key }
+                else if to.key_env == cfg.provider.key_env && !form.key.trim().is_empty() { &form.key } else { "" };
+            let key = if input.is_empty() { cfg.key(&to.key_env) } else { Key::from(&to.key_env, input) }.map_err(|_| t(BAD_KEY.0, BAD_KEY.1).to_string())?;
+            (to.url, to.model, Endpoint::Responses, None, key)
+        } else {
+            let to = &cfg.provider;
+            let key = if form.key.trim().is_empty() { cfg.key(&to.key_env) } else { Key::from(&to.key_env, &form.key) }.map_err(|_| t(BAD_KEY.0, BAD_KEY.1).to_string())?;
+            (to.url.clone(), to.model.clone(), to.endpoint, to.key_header.clone(), key)
+        };
+        let request = client().map_err(|_| t(NO_LINE.0, NO_LINE.1).to_string())?.get(endpoint::at(&url, "models"));
+        let response = endpoint.authorize(request, &key.bearer(), header.as_deref()).send().await.map_err(|_| t(NO_LINE.0, NO_LINE.1).to_string())?;
+        if response.status() == StatusCode::UNAUTHORIZED {
+            return Err(t(BAD_KEY.0, BAD_KEY.1).into());
+        }
+        if !response.status().is_success() {
+            return Err(t("模型列表接口不可用；可保存设置后验证实际请求", "Model listing is unavailable; save settings to test inference separately").into());
+        }
+        let value: Value = response.json().await.map_err(|_| t("服务未返回 JSON 模型列表，请核对 API 地址", "The service did not return a JSON model list; check the API URL").to_string())?;
+        let models = model_names(&value);
+        if models.is_none() {
+            return Err(t("未找到兼容的模型列表；可保存后验证实际请求", "No compatible model list found; inference can be tested after saving").into());
+        }
+        let models = models.unwrap();
+        let listed = models.iter().any(|name| name.trim_start_matches("models/") == model.trim_start_matches("models/"));
+        Ok(json!({"ok": true, "model_listed": listed, "models": models, "speech": speech}))
+    }
+}
+
+fn model_names(value: &Value) -> Option<Vec<String>> {
+    Some(value.get("data").or_else(|| value.get("models"))?.as_array()?.iter().filter_map(|model| model["id"].as_str().or_else(|| model["name"].as_str()).map(String::from)).collect())
 }
 
 const NO_HOME: &str = "USERPROFILE?";
@@ -359,7 +616,7 @@ fn client() -> Result<reqwest::Client> {
 
 /// Asks for the list of models, which costs nothing.
 async fn try_key(p: &Provider, key: &Key) -> Result<(), String> {
-    let r = async { client()?.get(p.at("models")).header("authorization", key.bearer()).send().await.map_err(anyhow::Error::from) }.await;
+    let r = async { p.endpoint.authorize(client()?.get(p.at("models")), &key.bearer(), p.key_header.as_deref()).send().await.map_err(anyhow::Error::from) }.await;
     let r = r.map_err(|_| t(NO_LINE.0, NO_LINE.1))?;
     let status = r.status();
     judged(status, &r.text().await.unwrap_or_default())
@@ -387,6 +644,140 @@ fn left(v: &Value) -> Option<String> {
 mod tests {
     use super::*;
     use crate::config::Language;
+
+    struct CustomFixture { accounts: Accounts, safe: Safe }
+    impl CustomFixture {
+        fn new(name: &str) -> Self {
+            let folder = std::env::temp_dir().join(format!("sayhand-custom-{name}-{}", std::process::id()));
+            let accounts = Accounts(Home(folder.clone()));
+            accounts.0.prepare().unwrap();
+            Self { accounts, safe: Safe::at(folder.join("safe")) }
+        }
+        fn form() -> CustomAccount {
+            CustomAccount { name: "fixture".into(), url: "https://example.test/v1".into(), model: "vision-fixture".into(), key: "unit-test-primary".into(), ..Default::default() }
+        }
+    }
+    impl Drop for CustomFixture {
+        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.accounts.0.0); }
+    }
+
+    #[test]
+    fn custom_account_saves_settings_and_seals_the_key() {
+        let fixture = CustomFixture::new("save");
+        fixture.accounts.save_custom_in(CustomFixture::form(), &fixture.safe).unwrap();
+        let cfg = fixture.accounts.config();
+        assert_eq!((cfg.provider.name.as_str(), cfg.provider.endpoint, cfg.provider.model.as_str()), ("fixture", Endpoint::ChatCompletions, "vision-fixture"));
+        assert!(cfg.typing_only() && !cfg.provider.websocket);
+        assert_eq!(fixture.safe.get(&cfg.provider.key_env).as_deref(), Some("unit-test-primary"));
+        let settings = read_text(&fixture.accounts.0.settings()).unwrap();
+        assert!(!settings.contains("unit-test-primary"));
+        fixture.accounts.set("use", "deepseek").unwrap();
+        fixture.accounts.reset().unwrap();
+        let cfg = fixture.accounts.config();
+        assert_eq!(custom(&cfg).unwrap().name, "fixture", "switching to an official service does not lose the custom profile");
+        fixture.accounts.write(chosen("use", "custom", &cfg).unwrap()).unwrap();
+        assert_eq!(fixture.accounts.config().provider.name, "fixture");
+        fixture.accounts.reset().unwrap();
+        assert_eq!(fixture.accounts.config().provider.name, "fixture", "reset keeps custom endpoint settings and credentials");
+    }
+
+    #[test]
+    fn changing_a_service_url_cannot_silently_reuse_its_saved_key() {
+        let fixture = CustomFixture::new("url");
+        fixture.accounts.save_custom_in(CustomFixture::form(), &fixture.safe).unwrap();
+        let before = read_text(&fixture.accounts.0.settings()).unwrap();
+        let mut form = CustomFixture::form();
+        form.key.clear();
+        form.url = "https://other.example/v1".into();
+        assert!(fixture.accounts.save_custom_in(form, &fixture.safe).is_err());
+        assert_eq!(read_text(&fixture.accounts.0.settings()).unwrap(), before);
+        let mut form = CustomFixture::form();
+        form.key.clear();
+        form.effort = "low".into();
+        form.max_output_tokens = None;
+        fixture.accounts.save_custom_in(form, &fixture.safe).unwrap();
+        assert_eq!(fixture.accounts.config().provider.effort, "low");
+        assert_eq!(fixture.accounts.config().provider.max_output_tokens, None, "clearing an optional limit removes the previous value");
+    }
+
+    #[test]
+    fn custom_profiles_use_separate_credential_slots() {
+        let fixture = CustomFixture::new("slots");
+        fixture.accounts.save_custom_in(CustomFixture::form(), &fixture.safe).unwrap();
+        let first = fixture.accounts.config().provider.key_env;
+        let mut second = CustomFixture::form();
+        second.name = "fixture-2".into();
+        second.key = "unit-test-second".into();
+        fixture.accounts.save_custom_in(second, &fixture.safe).unwrap();
+        let second = fixture.accounts.config().provider.key_env;
+        assert_ne!(first, second);
+        assert_eq!(fixture.safe.get(&first).as_deref(), Some("unit-test-primary"));
+        assert_eq!(fixture.safe.get(&second).as_deref(), Some("unit-test-second"));
+    }
+
+    #[test]
+    fn local_handsfree_retains_independent_speech_credentials() {
+        let fixture = CustomFixture::new("speech");
+        let mut form = CustomFixture::form();
+        form.speech_mode = "open".into();
+        form.speech_model = "sensevoice-int8-zh-en".into();
+        form.speech_url = "http://127.0.0.1:18768/v1".into();
+        form.speech_key = "unit-test-speech".into();
+        fixture.accounts.save_custom_in(form, &fixture.safe).unwrap();
+        let cfg = fixture.accounts.config();
+        assert!(cfg.handsfree() && cfg.duplex().is_none());
+        let speech = cfg.transcriber().unwrap();
+        assert_eq!(speech.model, "sensevoice-int8-zh-en");
+        assert!(speech.streaming_model.is_empty());
+        assert_ne!(speech.key_env, cfg.provider.key_env);
+        let mut edit = CustomFixture::form();
+        edit.key.clear();
+        edit.speech_mode = "open".into();
+        edit.speech_model = speech.model;
+        edit.speech_url = speech.url;
+        fixture.accounts.save_custom_in(edit, &fixture.safe).unwrap();
+        assert_eq!(fixture.accounts.config().transcriber().unwrap().key_env, speech.key_env);
+        assert_eq!(talk(true, &fixture.accounts.config())[0].2, text(TRANSCRIBE));
+    }
+
+    #[test]
+    fn invalid_custom_input_does_not_replace_the_settings() {
+        let fixture = CustomFixture::new("invalid");
+        let before = read_text(&fixture.accounts.0.settings()).unwrap();
+        for name in ["openai", "a/b", "a.b", ""] {
+            let mut form = CustomFixture::form(); form.name = name.into();
+            assert!(fixture.accounts.save_custom_in(form, &fixture.safe).is_err());
+        }
+        let mut form = CustomFixture::form(); form.max_output_tokens = Some(0);
+        assert!(fixture.accounts.save_custom_in(form, &fixture.safe).is_err());
+        let mut form = CustomFixture::form(); form.speech_mode = "open".into();
+        assert!(fixture.accounts.save_custom_in(form, &fixture.safe).is_err());
+        assert_eq!(read_text(&fixture.accounts.0.settings()).unwrap(), before);
+    }
+
+    #[test]
+    fn native_and_openai_model_lists_are_understood_without_html_false_positives() {
+        assert_eq!(model_names(&json!({"data": [{"id": "vision"}]})), Some(vec!["vision".into()]));
+        assert_eq!(model_names(&json!({"models": [{"name": "models/gemini"}]})), Some(vec!["models/gemini".into()]));
+        assert!(model_names(&json!({"html": "<html>login</html>"})).is_none());
+    }
+
+    #[tokio::test]
+    async fn custom_connection_test_reads_models_without_saving_or_inference() {
+        let fixture = CustomFixture::new("check");
+        let url = crate::chatgpt::tests::server(|request| {
+            assert!(request.starts_with("GET /models "));
+            (200, json!({"data": [{"id": "vision-fixture"}]}).to_string())
+        }).await;
+        let before = read_text(&fixture.accounts.0.settings()).unwrap();
+        let mut form = CustomFixture::form(); form.url = url;
+        let result = fixture.accounts.test_custom(form, false).await.unwrap();
+        assert!(result["ok"] == true && result["model_listed"] == true);
+        assert_eq!(read_text(&fixture.accounts.0.settings()).unwrap(), before);
+        let url = crate::chatgpt::tests::server(|_| (200, "<html>not an API</html>".into())).await;
+        let mut form = CustomFixture::form(); form.url = url;
+        assert!(fixture.accounts.test_custom(form, false).await.is_err());
+    }
 
     fn after(lines: Lines) -> Config {
         let folder = std::env::temp_dir().join(format!("sayhand-accounts-{}", std::process::id()));
@@ -484,5 +875,18 @@ mod tests {
         let v = json!({"is_available": true, "balance_infos": [{"currency": "CNY", "total_balance": "23.60"}]});
         assert_eq!(left(&v).as_deref(), Some("¥23.60"));
         assert_eq!(left(&json!({"error": 1})), None);
+    }
+}
+
+#[cfg(test)]
+mod credential_slot_tests {
+    use crate::config::custom_key_env;
+    #[test]
+    fn new_provider_url_rotates_slot_while_case_and_trailing_slash_do_not() {
+        let first = custom_key_env("Alpha", "https://example.test/v1");
+        assert_eq!(first, custom_key_env("alpha", "https://example.test/v1/"));
+        assert_ne!(first, custom_key_env("beta", "https://example.test/v1"));
+        assert_ne!(first, custom_key_env("alpha", "https://other.example.test/v1"));
+        assert_ne!(first, "OPENAI_API_KEY");
     }
 }

@@ -46,6 +46,7 @@ main.back>:not(header){--from:-18px}
 .row{position:relative;display:flex;align-items:center;gap:14px;width:100%;min-height:58px;padding:6px 0;border-bottom:1px solid var(--line);font-size:16px}
 .row>*{position:relative}
 .rows.close .row{min-height:48px;padding:3px 0}
+.rows.close{flex:1;min-height:0;overflow-y:auto;scrollbar-width:thin}
 .close .seg{height:40px}
 .close .thumb{height:34px}
 .close .seg:active .thumb{height:32px}
@@ -61,12 +62,12 @@ button.row:active>*{transform:scale(.985)}
 .new .tick path{animation:tick .34s .06s var(--out) backwards}
 @keyframes tick{from{stroke-dashoffset:20}}
 /* chosen is dark, so that nobody has to look twice */
-.seg{position:relative;display:grid;grid-auto-flow:column;grid-auto-columns:95px;height:44px;padding:3px;border-radius:13px;background:var(--soft)}
+.seg{position:relative;display:grid;grid-auto-flow:column;grid-auto-columns:var(--cell,95px);height:44px;padding:3px;border-radius:13px;background:var(--soft)}
 .seg button{position:relative;z-index:1;text-align:center;border-radius:10px;font-size:15px;color:var(--sub);transition:color .2s,transform .12s}
 .seg button:hover{color:var(--ink)}
 .seg button:active{transform:scale(.94)}
 .seg button[aria-pressed=true]{color:#fff}
-.thumb{position:absolute;top:3px;left:3px;width:95px;height:38px;border-radius:10px;background:var(--btn);box-shadow:0 2px 6px rgba(20,24,34,.2);transition:transform .34s var(--spring)}
+.thumb{position:absolute;top:3px;left:3px;width:var(--cell,95px);height:38px;border-radius:10px;background:var(--btn);box-shadow:0 2px 6px rgba(20,24,34,.2);transition:transform .34s var(--spring)}
 .seg:active .thumb{height:36px;top:4px}
 .go{width:100%;min-height:52px;border-radius:14px;background:var(--btn);color:#fff;font-size:16px;text-align:center;transition:background .2s,transform .12s;flex:none}
 .go:hover{background:#3a3f4b}
@@ -91,6 +92,20 @@ button.row:active>*{transform:scale(.985)}
 .field:focus-within{box-shadow:0 0 0 1.5px var(--ink)}
 .bad{margin:12px 0 0;color:var(--bad);font-size:14px}
 .field input:focus-visible{outline:none}
+.api-form{flex:1;min-height:0;overflow-y:auto;margin:16px -10px 0;padding:0 10px 12px;scrollbar-width:thin}
+.api-label{display:flex;flex-direction:column;gap:5px;margin:0 0 14px;font-size:13px;color:var(--sub)}
+.api-label input,.api-label select{width:100%;min-height:42px;border:1px solid var(--line);border-radius:10px;padding:8px 11px;background:#fff;color:var(--ink);font:inherit;font-size:14px;user-select:text}
+.api-label input:focus,.api-label select:focus{border-color:var(--ink)}
+.api-hint{margin:7px 0 14px;font-size:13px;color:var(--sub);line-height:1.55}
+.api-section{border-top:1px solid var(--line);padding-top:14px;margin-top:14px}
+.api-section summary{font-size:15px;cursor:default}
+.api-section[open] summary{margin-bottom:12px}
+.api-actions{display:flex;gap:8px;margin:10px 0}
+.api-actions .go{flex:1;min-height:42px;font-size:14px}
+.api-result{font-size:13px;line-height:1.5;margin:8px 0;color:var(--sub)}
+.api-result.ok{color:#245c38}
+.api-bottom{flex:none;padding-top:12px}
+.status-link{display:flex;justify-content:space-between;align-items:center;gap:8px;flex:none;min-height:36px;margin-top:8px;font-size:13px;color:var(--sub)}
 input::placeholder{color:#7b7e88}
 input::-ms-reveal{display:none}
 /* how loud it is */
@@ -174,6 +189,40 @@ const WORDS = {
   },
 };
 const line = (d, color, w = 18, more = "") => `<svg aria-hidden="true" ${more} width="${w}" height="${w}" viewBox="0 0 18 18" fill="none" stroke="${color}" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="${d}"/></svg>`;
+Object.assign(WORDS.zh, {
+  thirdParty: "第三方 API", apiAddress: "API 地址", apiModel: "模型名称", apiProtocol: "API 协议", profileName: "配置名称",
+  apiKey: "API Key", keyKept: "已安全保存，留空保持", effort: "推理档位", serviceTier: "服务层级", automatic: "服务默认", noThinking: "不推理",
+  reasoningLow: "低", reasoningMedium: "中", reasoningHigh: "高", outputLimit: "最大输出 Token（可留空）", keyHeader: "自定义 Key 请求头（可选）",
+  saveUse: "保存并使用", saving: "正在保存…", saved: "已配置", testApi: "测试 API 地址", testing: "正在检查…",
+  testSpeech: "测试转写服务", testOk: "接口可达，模型已列出；尚未验证实际生成", modelUnlisted: "接口可达，当前模型未在列表中；尚未验证实际生成",
+  testInfo: "测试只读取模型列表，不发送截图或发起付费推理。保存设置不会自动验证生成结果。",
+  speechSection: "语音转写服务", speechMode: "语音方式", speechOff: "关闭语音，仅打字", speechKey: "按住快捷键说话", speechOpen: "免按键，停顿后执行",
+  speechAddress: "转写 API 地址", speechModel: "转写模型名称", speechSecret: "转写 API Key", speechKeyHint: "与模型同一服务时可留空复用；独立服务需要自己的 Key。",
+  speechHelp: "可接本机 SenseVoice 等兼容转写服务。原始声音发给这里，识别文字交给所选模型。",
+  handsfreeInfo: "免按键会持续使用麦克风，把识别到的话当作指令。点击状态岛“停止”或连按两次 Esc 可暂停聆听。",
+  open: "免按键", showStatus: "显示状态岛", statusRunning: "程序已启动", statusPaused: "已暂停", statusHidden: "状态岛已隐藏",
+  statusStopped: "尚未运行", statusListening: "正在聆听", statusOffline: "连接中断，正在重连",
+  speechLocal: "本机转写", speechCloud: "云端 Live", speechMissing: "请先配置转写服务", typeToBegin: "点击状态岛输入文字",
+  advanced: "高级选项", newProfile: "新增配置", profiles: "已有配置", manageApi: "第三方 API 与语音", apiIntro: "配置支持图片和工具调用的模型，Key 仅加密保存在本机。",
+  protocolAuto: "从完整端点推断", speechDisabledHint: "当前只支持文字输入；可以在第三方 API 中配置语音。",
+});
+Object.assign(WORDS.en, {
+  thirdParty: "Custom API", apiAddress: "API URL", apiModel: "Model name", apiProtocol: "API format", profileName: "Profile name",
+  apiKey: "API key", keyKept: "Stored securely; leave blank to keep", effort: "Reasoning effort", serviceTier: "Service tier", automatic: "Service default", noThinking: "None",
+  reasoningLow: "Low", reasoningMedium: "Medium", reasoningHigh: "High", outputLimit: "Output token limit (optional)", keyHeader: "Custom key header (optional)",
+  saveUse: "Save and use", saving: "Saving…", saved: "Configured", testApi: "Check API URL", testing: "Checking…",
+  testSpeech: "Check speech service", testOk: "Endpoint reachable and model listed; inference has not been tested", modelUnlisted: "Endpoint reachable; model not listed and inference not tested",
+  testInfo: "Checks only read the model list. No screenshots or paid inference are submitted. Saving does not verify generation.",
+  speechSection: "Speech transcription", speechMode: "Speech mode", speechOff: "Off; typing only", speechKey: "Hold the shortcut to talk", speechOpen: "Hands-free; act after a pause",
+  speechAddress: "Transcription API URL", speechModel: "Transcription model", speechSecret: "Speech API key", speechKeyHint: "Leave blank to reuse a key for the same service; separate services need their own key.",
+  speechHelp: "Use an OpenAI-compatible transcription service, including local SenseVoice. Audio goes here; recognized text goes to the selected model.",
+  handsfreeInfo: "Hands-free keeps the microphone open and treats recognized speech as instructions. Click Stop on the status island or press Esc twice to pause listening.",
+  open: "Hands-free", showStatus: "Show status island", statusRunning: "App running", statusPaused: "Paused", statusHidden: "Status island hidden",
+  statusStopped: "Not running", statusListening: "Listening", statusOffline: "Connection lost; reconnecting",
+  speechLocal: "Local transcription", speechCloud: "Cloud Live", speechMissing: "Configure transcription first", typeToBegin: "Click the status island to type",
+  advanced: "Advanced", newProfile: "New profile", profiles: "Saved profiles", manageApi: "Custom API and speech", apiIntro: "Choose a model supporting images and tools. Keys are encrypted on this PC.",
+  protocolAuto: "Infer from full endpoint URL", speechDisabledHint: "Typing only. Configure speech on the custom API page to enable the microphone.",
+});
 const ICON = {
   back: line("M11 3.5 5.5 9l5.5 5.5", "currentColor"),
   more: line("M7 3.5 12.5 9 7 14.5", "#646771", 16),
@@ -197,7 +246,7 @@ let view = { page: "", from: "first", who: "deepseek", look: "", pick: false, se
 let balance = "", heard = 0, fresh = "", hearing = false;
 
 const w = (k) => WORDS[state.lang][k] ?? k;
-const name = (who) => (who === "plan" ? w("plan") : NAMES[who]);
+const name = (who) => (who === "plan" ? w("plan") : who === "custom" ? w("thirdParty") : NAMES[who]);
 
 // --- building ---
 
@@ -218,6 +267,7 @@ const go = (words, onclick, more) => el("button", { class: "go", onclick, ...mor
 const kbd = (k) => k.split("+").map((x) => el("kbd", {}, x));
 
 function seg(row) {
+  const cell = row.options.length > 2 ? 76 : 95;
   const at = Math.max(0, row.options.findIndex(([v]) => v === row.value));
   const press = (value) => {
     if (value === row.value) return;
@@ -225,8 +275,8 @@ function seg(row) {
     draw();
     choose(row.id, value, row.options.find(([v]) => v === value)[1]);
   };
-  return el("div", { class: "seg", role: "group", "aria-label": w(row.name) },
-    el("span", { class: "thumb", "aria-hidden": "true", id: "thumb-" + row.id, style: `transform:translateX(${at * 95}px)` }),
+  return el("div", { class: "seg", style: `--cell:${cell}px`, role: "group", "aria-label": w(row.name) },
+    el("span", { class: "thumb", "aria-hidden": "true", id: "thumb-" + row.id, style: `transform:translateX(${at * cell}px)` }),
     row.options.map(([value, name]) => el("button", { "aria-pressed": String(value === row.value), id: `${row.id}-${value}`, onclick: () => press(value) }, w(name))));
 }
 
@@ -269,8 +319,8 @@ const space = (h) => el("div", { style: `height:${h}px;flex:none` });
 // --- the pages ---
 
 const gpt = () => state.use === "gpt";
-const any = () => state.acc.deepseek || state.acc.plan || state.acc.api;
-const ask = (who, from) => move({ page: who === "plan" ? "login" : "key", who, from });
+const any = () => state.acc.deepseek || state.acc.plan || state.acc.api || state.acc.custom;
+const ask = (who, from) => move({ page: who === "custom" ? "custom" : who === "plan" ? "login" : "key", who, from });
 const langs = () => ({ id: "lang", name: "language", value: state.lang, options: [["zh", "中文"], ["en", "English"]] });
 
 // Where the ball is on each page: how large, how far down its middle. 0: not there.
@@ -287,7 +337,7 @@ const PAGES = {
   first: () => [
     space(140),
     el("h1", { class: "center" }, w("connectTitle")),
-    el("div", { class: "rows", style: "margin-top:24px" }, ["deepseek", "plan", "api"].map((who) => el("button", { class: "row", id: "f-" + who, onclick: () => ask(who, "first") }, el("span", { class: "fill" }, name(who)), icon("more")))),
+    el("div", { class: "rows", style: "margin-top:24px" }, ["deepseek", "plan", "api", "custom"].map((who) => el("button", { class: "row", id: "f-" + who, onclick: () => ask(who, "first") }, el("span", { class: "fill" }, name(who)), icon("more")))),
     el("div", { class: "end" }, dots(0)),
   ],
 
@@ -309,7 +359,7 @@ const PAGES = {
 
   ready: () => [
     space(330),
-    el("h1", { class: "center", style: "display:flex;justify-content:center;align-items:center;gap:10px;font-size:24px" }, state.talk.mode === "key" ? w("tryKey")(el("span", { class: "keys" }, kbd(state.talk.name))) : w("tryOpen")),
+    el("h1", { class: "center", style: "display:flex;justify-content:center;align-items:center;gap:10px;font-size:24px" }, state.talk.typing_only ? w("typeToBegin") : state.talk.mode === "key" ? w("tryKey")(el("span", { class: "keys" }, kbd(state.talk.name))) : w("tryOpen")),
     el("div", { class: "end" }, next(w("start")), dots(3)),
   ],
 
@@ -319,9 +369,11 @@ const PAGES = {
     el("div", { class: "rows close", style: "margin-top:4px" },
       state.rows.filter((r) => r.id !== "pointer").map(choice), choice(ways()), hotkey(), micRow(), state.rows.filter((r) => r.id === "pointer").map(choice),
       state.prefs && el("button", { class: "row", id: "prefs", onclick: () => move({ page: "prefs" }) }, el("span", {}, w("prefs")), el("span", { class: "note" }, state.prefs.lines.length || ""), icon("more")),
-      el("button", { class: "row", id: "account", onclick: () => move({ page: "account", look: state.use }) }, el("span", {}, w("account")), el("span", { class: "note" }, gpt() ? (state.acc[state.gpt] ? name(state.gpt) : w("connect")) : state.acc.deepseek ? w("connected") : w("connect")), icon("more")),
+      el("button", { class: "row", id: "account", onclick: () => move({ page: "account", look: state.use }) }, el("span", {}, w("account")), el("span", { class: "note" }, state.use === "custom" ? w("thirdParty") + " · " + (state.custom?.name || "") : gpt() ? (state.acc[state.gpt] ? name(state.gpt) : w("connect")) : state.acc.deepseek ? w("connected") : w("connect")), icon("more")),
+      state.use === "custom" && el("button", { class: "row", id: "speech-settings", onclick: () => move({ page: "custom", from: "home", speechOpen: true }) }, el("span", {}, w("speechSection")), el("span", { class: "note" }, state.talk.typing_only ? w("off") : state.talk.local_speech ? w("speechLocal") : state.talk.cloud_live ? w("speechCloud") : w("saved")), icon("more")),
       el("div", { class: "row" }, el("span", { class: "fill", style: "flex:1" }, w("language")), seg(langs()))),
     el("div", { class: "foot" }, sure("reset", "resetSure", "restore", () => { tell("reset"); say(w("restored")); }) || [text(w("reset"), () => move({ sure: "reset" }), { id: "reset" }), el("span", { style: "flex:1" }), text(w("agent"), () => { tell("agent"); say(w("copied")); }, { id: "agent" })]),
+    el("div", { class: "status-link" }, el("span", { id: "app-status", role: "status" }, statusText()), text(w("showStatus"), () => tell("show-status"), { id: "show-status" })),
     micList(),
   ],
 
@@ -382,8 +434,11 @@ const PAGES = {
       there && el("div", { class: "low" },
         plan ? text(w("usage"), () => tell("open", { what: "usage" })) : text(w("swap"), () => ask(who, "account")),
         text(w(plan ? "out" : "cut"), () => tell("cut", { who }), { id: "cut" })),
+      text(w("manageApi"), () => move({ page: "custom", from: "account" }), { id: "custom-account" }),
     ];
   },
+
+  custom: () => customPage(),
 
   key: () => {
     const field = el("input", { id: "key", type: "password", "aria-label": "API Key", placeholder: "API Key", autocomplete: "off", spellcheck: "false", value: view.key || "", disabled: view.busy });
@@ -440,11 +495,100 @@ const PAGES = {
   ],
 };
 
-const BACK = { first: () => "hello", mic: () => (any() ? "hello" : "first"), talk: () => "mic", ready: () => "talk", account: () => "home", prefs: () => "home", voice: () => (view.setup ? "" : "account"), key: () => view.from, login: () => view.from };
+const API_DEFAULT = { name: "thirdparty", endpoint: "chat_completions", url: "", model: "", effort: "", tier: "", key: "", key_header: "", max_output_tokens: 8192, speech_mode: "off", speech_model: "", speech_url: "", speech_key: "", key_present: false, speech_key_present: false };
+const apiDraft = () => view.api || (view.api = { ...API_DEFAULT, ...state.custom, key: "", speech_key: "" });
+function apiPayload() {
+  const form = apiDraft();
+  return Object.fromEntries(["name", "endpoint", "url", "model", "effort", "tier", "key", "key_header", "max_output_tokens", "speech_mode", "speech_model", "speech_url", "speech_key"].map((key) =>
+    [key, key === "max_output_tokens" ? Number(form[key]) || null : key === "endpoint" && !form[key] ? null : form[key]]));
+}
+function customPage() {
+  const form = apiDraft(), disabled = view.busy || !!view.apiBusy;
+  const canKeepKey = () => form.key_present && form.name === state.custom?.name && form.url.trim().replace(/\/+$/, "") === state.custom.url.trim().replace(/\/+$/, "");
+  const ready = () => !!(form.name.trim() && form.url.trim() && form.model.trim() && (form.key.trim() || canKeepKey()));
+  const field = (key, label, more = {}) => {
+    const input = el("input", { id: "api-" + key, value: form[key] ?? "", autocomplete: "off", spellcheck: "false", disabled, "aria-label": w(label), ...more });
+    input.addEventListener("input", () => {
+      form[key] = input.value;
+      view.apiResult = view.speechResult = null;
+      document.getElementById("api-feedback")?.replaceChildren();
+      document.getElementById("api-save").disabled = disabled || !ready();
+      document.getElementById("api-test").disabled = disabled || !ready();
+    });
+    return el("label", { class: "api-label" }, w(label), input);
+  };
+  const select = (key, label, options) => {
+    const input = el("select", { id: "api-" + key, disabled, "aria-label": w(label) }, options.map(([value, label]) => el("option", { value, selected: form[key] === value }, w(label))));
+    input.addEventListener("change", () => { form[key] = input.value; if (key === "endpoint" && !["responses","chat_completions"].includes(form.endpoint)) form.tier = ""; view.apiResult = view.speechResult = null; draw(); });
+    return el("label", { class: "api-label" }, w(label), input);
+  };
+  const result = (value) => value && el("p", { class: "api-result " + (value.ok ? "ok" : "bad"), role: value.ok ? "status" : "alert" }, value.ok ? w(value.model_listed ? "testOk" : "modelUnlisted") : value.why);
+  const test = (speech) => {
+    if (!ready() || disabled) return;
+    tell("test-custom", { form: apiPayload(), speech });
+    view.apiBusy = speech ? "speech" : "api";
+    draw();
+  };
+  const profile = (state.custom_profiles || []).length > 0 && el("label", { class: "api-label" }, w("profiles"), el("select", {
+    id: "api-profiles", disabled, onchange: (e) => {
+      if (e.target.value === "new") {
+        let name = "thirdparty", n = 2;
+        while ((state.custom_profiles || []).includes(name)) name = "thirdparty" + n++;
+        view.api = { ...API_DEFAULT, name, key: "", speech_key: "" };
+        view.apiResult = view.speechResult = null;
+        draw();
+      } else if (e.target.value !== form.name) {
+        view.api = null;
+        tell("set", { id: "custom-profile", value: e.target.value });
+      }
+    },
+  }, (state.custom_profiles || []).map((value) => el("option", { value, selected: form.name === value }, value)), el("option", { value: "new", selected: !(state.custom_profiles || []).includes(form.name) }, w("newProfile"))));
+  const speech = el("details", { class: "api-section", id: "speech-options", open: view.speechOpen || form.speech_mode !== "off" }, el("summary", {}, w("speechSection")),
+    select("speech_mode", "speechMode", [["off", "speechOff"], ["key", "speechKey"], ["open", "speechOpen"]]),
+    el("p", { class: "api-hint" }, w("speechHelp")),
+    form.speech_mode === "open" && el("p", { class: "api-hint", id: "handsfree-info" }, w("handsfreeInfo")),
+    form.speech_mode !== "off" && [
+      field("speech_url", "speechAddress", { type: "url", placeholder: "http://127.0.0.1:PORT/v1" }),
+      field("speech_model", "speechModel", { placeholder: "sensevoice-int8-zh-en" }),
+      field("speech_key", "speechSecret", { type: "password", placeholder: form.speech_key_present ? w("keyKept") : w("apiKey") }),
+      el("p", { class: "api-hint" }, w("speechKeyHint")),
+      go(w(view.apiBusy === "speech" ? "testing" : "testSpeech"), () => test(true), { class: "go plain", id: "speech-test", disabled: disabled || !ready() }),
+      result(view.speechResult),
+    ]);
+  const advanced = el("details", { class: "api-section" }, el("summary", {}, w("advanced")),
+    select("effort", "effort", [["", "automatic"], ["none", "noThinking"], ["minimal", "minimal"], ["low", "reasoningLow"], ["medium", "reasoningMedium"], ["high", "reasoningHigh"], ["xhigh", "xhigh"], ["max", "max"]]),
+    ["responses", "chat_completions"].includes(form.endpoint) && select("tier", "serviceTier", [["", "automatic"], ["auto", "auto"], ["default", "default"], ["priority", "priority"], ["flex", "flex"], ["fast", "fast"]]),
+    field("max_output_tokens", "outputLimit", { type: "number", min: "1", max: "4294967295" }),
+    field("key_header", "keyHeader", { placeholder: "api-key" }));
+  const save = () => {
+    if (!ready() || disabled) return;
+    tell("save-custom", { form: apiPayload() });
+    view.busy = true;
+    view.wrong = "";
+    draw();
+  };
+  return [
+    el("h1", {}, w("thirdParty")),
+    el("p", { class: "api-hint", style: "margin-bottom:0" }, w("apiIntro")),
+    el("div", { class: "api-form", id: "api-form" }, profile,
+      field("name", "profileName", { pattern: "[A-Za-z0-9_-]+", maxlength: "64" }),
+      select("endpoint", "apiProtocol", [["", "protocolAuto"], ["responses", "Responses"], ["chat_completions", "Chat Completions"], ["messages", "Anthropic Messages"], ["generate_content", "Gemini generateContent"]]),
+      field("url", "apiAddress", { type: "url", placeholder: "https://example.com/v1" }),
+      field("model", "apiModel", { placeholder: "your-vision-model" }),
+      field("key", "apiKey", { type: "password", placeholder: form.key_present ? w("keyKept") : w("apiKey") }),
+      go(w(view.apiBusy === "api" ? "testing" : "testApi"), () => test(false), { class: "go plain", id: "api-test", disabled: disabled || !ready() }),
+      el("div", { id: "api-feedback" }, result(view.apiResult)),
+      el("p", { class: "api-hint" }, w("testInfo")), advanced, speech),
+    el("div", { class: "api-bottom" }, view.wrong && el("p", { class: "bad", id: "api-error", role: "alert" }, view.wrong),
+      go(w(view.busy ? "saving" : "saveUse"), save, { id: "api-save", disabled: disabled || !ready() })),
+  ];
+}
+
+const BACK = { first: () => "hello", mic: () => (any() ? "hello" : "first"), talk: () => "mic", ready: () => "talk", account: () => "home", prefs: () => "home", custom: () => view.from || "home", voice: () => (view.setup ? "" : "account"), key: () => view.from, login: () => view.from };
 const SKIP = { first: "mic", mic: "talk", talk: "ready" };
 
 // An account is there and everything about it has been asked.
-const leave = () => move({ page: view.setup ? "mic" : "home" });
+const leave = () => move({ page: view.setup ? state.talk.typing_only ? "ready" : "mic" : "home" });
 // The first start is over: the ball goes to its place at the top of the screen, and the program takes over from there.
 const finish = () => tell("finish");
 
@@ -465,12 +609,17 @@ function say(words) {
 }
 
 function choose(id, value, words, mark) {
+  if (id === "use" && value === "custom" && !state.acc.custom) return ask("custom", "home");
   // an account that is missing is connected first; the program is told once it is there
-  if (id === "use") {
+  if (id === "use" && value !== "custom") {
     const who = value === "deepseek" ? "deepseek" : state.acc[state.gpt] ? state.gpt : state.acc.plan ? "plan" : state.acc.api ? "api" : "";
     if (value === "deepseek" && !state.acc.deepseek) return ask("deepseek", "home");
     if (value === "gpt" && !who) return move({ page: "account", look: "gpt" });
     if (value === "gpt" && who !== state.gpt) tell("set", { id: "gpt", value: who });
+  }
+  if (id === "mode" && value === "open" && state.use === "custom" && !state.talk.speech_configured) {
+    state.talk.mode = "key";
+    return move({ page: "custom", from: view.setup ? "talk" : "home", speechOpen: true });
   }
   // so does whoever listens all the time
   if (id === "mode" && value === "open" && state.talk.needs) {
@@ -495,9 +644,16 @@ function grab() {
 }
 
 function move(to) {
+  if (to.page === "account" && to.look === "custom") to = { ...to, page: "custom", from: "home" };
   if (view.grab) tell("grab", { on: false });
   const from = view.page;
   if (from === "login" && view.busy && to.page && to.page !== "login" && to.page !== "linked") tell("cancel");
+  if (from === "custom" && to.page && to.page !== from) {
+    if (view.api) { view.api.key = ""; view.api.speech_key = ""; }
+    view.api = null;
+    view.apiResult = view.speechResult = null;
+    view.apiBusy = "";
+  }
   if (to.page && to.page !== from) view = { ...view, busy: false, wrong: "", sure: "", said: "", key: "", as: "" };
   view.grab = false;
   if (to.page && to.page !== from) view.pick = false;
@@ -517,7 +673,7 @@ function move(to) {
 
 function draw(other) {
   if (!state) return;
-  const page = document.getElementById("page"), ball = document.getElementById("ball"), focus = document.activeElement?.id, before = Object.fromEntries([...document.querySelectorAll(".thumb")].map((t) => [t.id, t.style.transform])), at = document.querySelector(".many,.pop")?.scrollTop, was = !!document.getElementById("pop");
+  const page = document.getElementById("page"), ball = document.getElementById("ball"), focus = document.activeElement?.id, before = Object.fromEntries([...document.querySelectorAll(".thumb")].map((t) => [t.id, t.style.transform])), at = document.querySelector(".many,.pop,.api-form")?.scrollTop, was = !!document.getElementById("pop");
   document.documentElement.lang = state.lang === "zh" ? "zh-CN" : "en";
   const back = BACK[view.page]?.(), skip = view.setup && SKIP[view.page];
   page.replaceChildren(el("header", {}, back ? el("button", { class: "ico", "aria-label": w("back"), id: "back", onclick: () => move({ page: back }) }, icon("back")) : el("span"), skip && text(w("skip"), () => move({ page: skip }), { id: "skip" })), ...PAGES[view.page]().flat().filter(Boolean));
@@ -532,7 +688,7 @@ function draw(other) {
     return;
   }
   page.classList.remove("in");
-  const list = document.querySelector(".many,.pop");
+  const list = document.querySelector(".many,.pop,.api-form");
   if (list && at) list.scrollTop = at;
   if (list?.id === "pop") {
     list.style.top = document.getElementById("mic").getBoundingClientRect().bottom - 2 + "px";
@@ -565,7 +721,18 @@ function level(v) {
 
 // --- what the program says ---
 
+function statusText() {
+  const s = state?.status;
+  return w(s?.hidden ? "statusHidden" : !s?.running ? "statusStopped" : s.offline ? "statusOffline" : s.paused ? "statusPaused" : s.listening ? "statusListening" : "statusRunning");
+}
+
 const SAYS = {
+  status(m) {
+    if (!state) return;
+    state.status = m.status;
+    const label = document.getElementById("app-status");
+    if (label) label.textContent = statusText();
+  },
   // everything there is to show; sent at the start and after every change
   state(m) {
     const start = !state;
@@ -574,7 +741,7 @@ const SAYS = {
     if (start && state.page === "account" && any()) return move({ page: "account", look: state.use });
     if (start) return move(state.first ? { page: "hello", setup: true } : { page: any() ? "home" : "first", setup: !any() });
     if (view.setup) return draw();
-    if (!any() && view.page !== "key" && view.page !== "login") return move({ page: "first", setup: true });
+    if (!any() && !["key", "login", "custom"].includes(view.page)) return move({ page: "first", setup: true });
     if (view.page === "account" && !(view.look === "gpt" ? state.acc.plan || state.acc.api : state.acc.deepseek)) return move({ page: "home" });
     if (view.page === "prefs" && document.activeElement?.tagName === "INPUT") return; // not while somebody types
     draw();
@@ -582,12 +749,23 @@ const SAYS = {
   connected(m) {
     state = m.state;
     if (m.who === "plan") return move({ page: "linked" });
+    if (m.who === "custom") {
+      view.busy = false;
+      return view.setup ? leave() : move({ page: "home" });
+    }
     if (view.page !== "key") return draw();
     if (view.setup && view.from !== "talk") return leave();
     move({ page: view.from === "first" ? "home" : view.from });
   },
   failed(m) {
-    if (view.page === "key" || view.page === "login") move({ busy: false, wrong: m.why });
+    if (["key", "login", "custom"].includes(view.page)) move({ busy: false, wrong: m.why });
+  },
+  "custom-tested"(m) {
+    if (view.page !== "custom") return;
+    view.apiBusy = "";
+    if (m.result.speech) view.speechResult = m.result;
+    else view.apiResult = m.result;
+    draw();
   },
   pasted(m) {
     if (view.page === "key" && !view.busy) move({ key: m.text, wrong: "" });

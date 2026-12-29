@@ -14,7 +14,6 @@ use base64::Engine;
 use futures_util::StreamExt;
 use futures_util::future::BoxFuture;
 use futures_util::stream::{FuturesOrdered, FuturesUnordered};
-use reqwest::header::AUTHORIZATION;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -190,7 +189,7 @@ pub fn sse_json(line: &[u8]) -> Option<Value> {
 
 /// Where the pieces of an answer come from.
 enum Pieces {
-    Http { buf: Vec<u8>, stream: std::pin::Pin<Box<dyn futures_util::Stream<Item = reqwest::Result<bytes::Bytes>> + Send>> },
+    Http(crate::endpoint::Events),
     Line(Answer),
 }
 
@@ -199,18 +198,7 @@ impl Pieces {
     async fn next(&mut self) -> Result<Option<Value>> {
         match self {
             Self::Line(a) => Ok(Some(a.events.recv().await.context("连接已断开")?)),
-            Self::Http { buf, stream } => loop {
-                while let Some(p) = buf.iter().position(|&b| b == b'\n') {
-                    let line: Vec<u8> = buf.drain(..=p).collect();
-                    if let Some(v) = sse_json(&line) {
-                        return Ok(Some(v));
-                    }
-                }
-                match stream.next().await {
-                    Some(chunk) => buf.extend_from_slice(&chunk?),
-                    None => return Ok(None),
-                }
-            },
+            Self::Http(stream) => stream.next().await.transpose(),
         }
     }
 }
@@ -419,16 +407,17 @@ impl Vision {
     pub async fn warm(&self) {
         let b = &self.provider;
         if let Ok(auth) = self.auth.header().await {
-            let _ = self.http.get(b.at(&if b.api == Api::OpenAi { format!("models/{}", b.model) } else { "models".into() })).header(AUTHORIZATION, auth).send().await;
+            let req = self.http.get(b.at(&if b.api == Api::OpenAi { format!("models/{}", b.model) } else { "models".into() }));
+            let _ = b.endpoint.authorize(req, &auth, b.key_header.as_deref()).send().await;
         }
     }
 
     /// One request by itself. On the plan two things can be put right, each once: the tier and the token.
-    async fn send(&self, body: Value) -> Result<reqwest::Response> {
+    async fn send(&self, body: Value) -> Result<crate::endpoint::Response> {
         self.send_by(&self.provider, body).await
     }
 
-    async fn send_by(&self, to: &Provider, mut body: Value) -> Result<reqwest::Response> {
+    async fn send_by(&self, to: &Provider, mut body: Value) -> Result<crate::endpoint::Response> {
         let mut renewed = false;
         for _ in 0..3 {
             let auth = self.auth.header().await?;
@@ -451,14 +440,15 @@ impl Vision {
     fn body(&self, a: &Ask, see: &Pictures) -> Value {
         let m = &self.provider;
         // OpenAI remembers the conversation: the setting it began with stays, or everything before would have to be read anew
-        let remembers = m.api == Api::OpenAi;
+        let remembers = m.api == Api::OpenAi && m.websocket;
         // a quick question has to be quick
         let effort = if !remembers && (a.frame.is_none() || a.plain) { "none" } else if a.think && (a.link.is_none() || !remembers) { &m.think } else { &m.effort };
         let mut b = json!({"model": m.model, "stream": true, "reasoning": {"effort": effort}, "tool_choice": "required"});
         let mut set = |k: &str, v: Value| drop(b.as_object_mut().expect("object").insert(k.into(), v));
-        if remembers {
+        if let Some(n) = m.max_output_tokens { set("max_output_tokens", json!(n)); }
+        if m.api == Api::OpenAi {
             set("store", json!(false));
-            set("service_tier", json!(m.tier));
+            if !m.tier.is_empty() { set("service_tier", json!(m.tier)); }
             set("parallel_tool_calls", json!(a.frame.is_some()));
         }
         if a.frame.is_none() {
@@ -473,7 +463,7 @@ impl Vision {
                 set("previous_response_id", json!(p.response));
             }
             input.extend(l.results.iter().map(|(id, r)| json!({"type": "function_call_output", "call_id": id, "output": r})));
-            if remembers && a.think != l.thinking {
+            if self.provider.websocket && a.think != l.thinking {
                 input.push(json!({"type": "configuration_update", "reasoning": {"effort": if a.think { &m.think } else { &m.effort }}}));
             }
         }
@@ -559,12 +549,13 @@ impl Vision {
         let mut body = json!({"model": m.model, "stream": true, "reasoning": {"effort": if openai { &m.effort } else { "none" }}, "tool_choice": "required",
             "instructions": self.prompts.note("remember", &[]), "tools": wish_tools(&self.prompts), "input": text});
         if openai {
-            (body["store"], body["service_tier"]) = (json!(false), json!(m.tier));
+            body["store"] = json!(false);
+            if !m.tier.is_empty() { body["service_tier"] = json!(m.tier); }
         }
         if let Some(p) = self.auth.plan() {
             p.fit(&mut body)?;
         }
-        let mut pieces = Pieces::Http { buf: vec![], stream: Box::pin(self.send(body).await?.bytes_stream()) };
+        let mut pieces = Pieces::Http(self.send(body).await?.events());
         let mut change = None;
         while let Some(e) = pieces.next().await? {
             match e["type"].as_str().unwrap_or("") {
@@ -703,7 +694,7 @@ impl Vision {
                 let resp = tokio::time::timeout(silent, self.send(body)).await.context("请求超时")??;
                 server = resp.headers().get("openai-processing-ms").and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
                 headers = Some(t0.elapsed().as_millis() as u64);
-                Pieces::Http { buf: vec![], stream: Box::pin(resp.bytes_stream()) }
+                Pieces::Http(resp.events())
             }
         };
 
@@ -1088,6 +1079,16 @@ mod tests {
         };
         assert_eq!((effort(Api::DeepSeek, false), effort(Api::DeepSeek, true)), (json!("low"), json!("none")));
         assert_eq!((effort(Api::OpenAi, false), effort(Api::OpenAi, true)), (json!("low"), json!("low")), "there the setting of the conversation stays");
+    }
+
+    #[test]
+    fn http_sessions_set_reasoning_on_each_request_without_websocket_configuration_items() {
+        let vision = Vision { http: client().unwrap(), auth: Auth::Key(crate::key::Key::fake("test")), provider: Provider { websocket: false, effort: "none".into(), think: "high".into(), ..Provider::default() }, quality: 85, prompts: Arc::default(), case: Case::default(), line: None };
+        let ask = Ask { frame: Some(Arc::new(crate::frame::tests::flat(64, 36, 9))), think: true, link: Some(Link { conn: 0, from: None, results: vec![], thinking: false }), ..Ask::quick("点一下".into(), (false, false)) };
+        let body = vision.body(&ask, &Pictures::default());
+        assert_eq!(body["reasoning"]["effort"], "high");
+        assert_eq!(body["store"], false);
+        assert!(!body["input"].as_array().unwrap().iter().any(|i| i["type"] == "configuration_update"));
     }
 
     /// Ask on the plan. `f` plays the server; returns what came out, what was sent, and what it was worth.

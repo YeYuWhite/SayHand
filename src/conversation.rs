@@ -6,6 +6,7 @@
 //! that brings along everything said before it, which is kept here. For everybody else this looks like a connection that never breaks.
 use crate::auth::Auth;
 use crate::config::Provider;
+use crate::endpoint::{self, Response};
 use crate::log::Log;
 use anyhow::{Context, Result, bail};
 use futures_util::{SinkExt, StreamExt};
@@ -34,13 +35,24 @@ const KEPT: usize = 16;
 pub const ONCE: &str = "once";
 
 /// Send one request. If the strict address does not take it and the usual one does, it is the usual one from now on.
-pub async fn post(http: &reqwest::Client, to: &Provider, auth: &HeaderValue, body: Bytes) -> reqwest::Result<reqwest::Response> {
-    post_to(http, to.strict(), to, auth, body).await
+pub async fn post(http: &reqwest::Client, to: &Provider, auth: &HeaderValue, body: Bytes) -> Result<Response> {
+    // Keep the existing Responses path from decoding and encoding large screenshots again.
+    if to.endpoint == endpoint::Endpoint::Responses && to.max_output_tokens.is_none() && !to.effort.is_empty() && !to.think.is_empty() {
+        return Ok(Response::new(post_to(http, to.strict(), to, auth, body, false).await?, to.endpoint));
+    }
+    let body: Value = serde_json::from_slice(&body)?;
+    let stream = body["stream"] == true;
+    let body = endpoint::request(to.endpoint, body, to.max_output_tokens)?;
+    let raw = post_to(http, to.strict(), to, auth, body.to_string().into(), stream).await?;
+    Ok(Response::new(raw, to.endpoint))
 }
 
-async fn post_to(http: &reqwest::Client, strict: Option<String>, to: &Provider, auth: &HeaderValue, body: Bytes) -> reqwest::Result<reqwest::Response> {
-    let send = |url: String| http.post(url).header(AUTHORIZATION, auth.clone()).header(CONTENT_TYPE, "application/json").body(body.clone()).send();
-    let usual = to.at("responses");
+async fn post_to(http: &reqwest::Client, strict: Option<String>, to: &Provider, auth: &HeaderValue, body: Bytes, stream: bool) -> reqwest::Result<reqwest::Response> {
+    let send = |url: String| {
+        let req = http.post(url).header(CONTENT_TYPE, "application/json").body(body.clone());
+        to.endpoint.authorize(req, auth, to.key_header.as_deref()).send()
+    };
+    let usual = to.endpoint.url(&to.url, &to.model, stream);
     let Some(strict) = strict else { return send(usual).await };
     let r = send(strict).await?;
     // it is gone, or does not like how the functions are described; whatever else is wrong would be wrong at the other one as well
@@ -290,19 +302,15 @@ impl Line {
                 if !r.status().is_success() {
                     bail!("HTTP {}: {}", r.status(), r.text().await.unwrap_or_default().chars().take(300).collect::<String>());
                 }
-                let (mut buf, mut stream) = (vec![], r.bytes_stream());
-                while let Some(chunk) = stream.next().await {
-                    buf.extend_from_slice(&chunk?);
-                    while let Some(p) = buf.iter().position(|&c| c == b'\n') {
-                        let line: Vec<u8> = buf.drain(..=p).collect();
-                        let Some(v) = crate::vision::sse_json(&line) else { continue };
-                        if v["type"] == "response.completed" {
-                            me.keep(number, &v["response"], std::mem::take(&mut said));
-                        }
-                        // nobody waits for it any more: that also ends the request
-                        if tx.send(v).is_err() {
-                            return Ok(());
-                        }
+                let mut stream = r.events();
+                while let Some(v) = stream.next().await {
+                    let v = v?;
+                    if v["type"] == "response.completed" {
+                        me.keep(number, &v["response"], std::mem::take(&mut said));
+                    }
+                    // nobody waits for it any more: that also ends the request
+                    if tx.send(v).is_err() {
+                        return Ok(());
                     }
                 }
                 anyhow::Ok(())
@@ -444,7 +452,7 @@ pub mod tests {
         for (strict, usual, back, loose) in [(200, 500, 200, false), (429, 200, 429, false), (404, 200, 200, true), (400, 400, 400, false)] {
             let ((a, _), (b, left)) = (answering(vec![strict]).await, answering(vec![usual]).await);
             let to = Provider { url: b, loose: Arc::default(), ..p.clone() };
-            let r = post_to(&crate::vision::client().unwrap(), Some(a), &to, &HeaderValue::from_static("x"), Bytes::from_static(b"{}")).await.unwrap();
+            let r = post_to(&crate::vision::client().unwrap(), Some(a), &to, &HeaderValue::from_static("x"), Bytes::from_static(b"{}"), false).await.unwrap();
             assert_eq!((r.status().as_u16(), to.loose.load(Ordering::Relaxed)), (back, loose), "{strict} {usual}");
             assert_eq!(left.lock().unwrap().is_empty(), matches!(strict, 400 | 404));
         }

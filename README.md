@@ -15,7 +15,7 @@
 - **不挑软件。** 只看截图、只发键鼠操作，不装浏览器插件，也不读取控件信息。
 - **平时没有窗口。** 只有屏幕顶部一个小球，做事时旁边显示任务名称和停止按钮。
 
-用 Rust 编写。支持 OpenAI（API key 或 ChatGPT 订阅）和 DeepSeek，也可以接入其他兼容 Responses API 的服务。
+用 Rust 编写。支持 OpenAI（API key 或 ChatGPT 订阅）和 DeepSeek，也可以接入第三方 Responses、Chat Completions、Anthropic Messages 和 Gemini generateContent 接口。配置方法见[第三方 API 接入](docs/third-party-api.zh-CN.md)。
 
 > [!WARNING]
 > 语言模型会实际操作你的电脑，可能看错、点错。屏幕截图和你说的话会发给你选择的模型服务商。请先阅读[安全](#安全)和[隐私](#隐私)。
@@ -39,6 +39,7 @@
 | DeepSeek | 点“获取 API Key”，在打开的网页里登录并创建一个 key，复制后回来点“粘贴”，再点“连接” | 不需要别的 |
 | ChatGPT 订阅（Plus、Pro） | 点“使用 ChatGPT 继续”，在浏览器里登录 | 订阅不包含语音，另外连接一个 OpenAI 或 DeepSeek 的 API key；否则只能打字 |
 | OpenAI API | 和 DeepSeek 一样 | 不需要别的 |
+| 第三方 API | 在“第三方 API”中填写协议、地址、模型和 Key，保存并使用 | 可单独配置兼容转写服务，支持按键和免按键；见[接入说明](docs/third-party-api.zh-CN.md) |
 
 API key 按用量收费，和 ChatGPT 订阅分开计算，账户里要有余额。DeepSeek 便宜得多，适合短而明确的事，例如打开程序、查资料、改设置。复杂或精细的工作建议用 GPT。
 

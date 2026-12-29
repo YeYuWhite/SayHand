@@ -20,6 +20,7 @@ mod console_input;
 mod conversation;
 mod crops;
 mod displays;
+mod endpoint;
 mod executor;
 mod frame;
 mod frame_history;
@@ -230,6 +231,9 @@ async fn models(p: &Arc<chatgpt::Plan>, cfg: &config::Config) -> Result<()> {
 
 /// How the user's words get to the model. Only the keys that are needed are asked for.
 fn hearing(cfg: &config::Config, http: &reqwest::Client) -> Result<Hearing> {
+    if cfg.typing_only() {
+        return Ok(Hearing::Held(None));
+    }
     if let Some(live) = cfg.duplex() {
         let key = cfg.key(&live.key_env).with_context(|| format!("{} 需要 API key，ChatGPT 订阅不包含语音接口；也可以将 [provider.{}] live 设为 \"\"", live.model, cfg.provider.name))?;
         return Ok(Hearing::Always { live, key, http: http.clone() });
@@ -399,9 +403,10 @@ async fn run(mut cfg: config::Config, prompts: prompts::Prompts, mut args: Args,
         s.watch(view.clone(), shots.map(PathBuf::from));
     }
     let screens = view.displays().len() > 1;
-    let line = Some(match cfg.provider.api {
-        config::Api::OpenAi => conversation::Line::new(&cfg.provider.at("responses"), auth.clone(), log.clone()),
-        config::Api::DeepSeek => conversation::Line::telling_all(cfg.provider.clone(), auth.clone(), log.clone(), http.clone()),
+    let line = Some(if cfg.provider.websocket {
+        conversation::Line::new(&cfg.provider.at("responses"), auth.clone(), log.clone())
+    } else {
+        conversation::Line::telling_all(cfg.provider.clone(), auth.clone(), log.clone(), http.clone())
     });
     let elevated = input::we_are_elevated() && sim.is_none();
     let case = prompts::Case { screens, small: cfg.provider.small_height > 0, parts: cfg.provider.api == config::Api::DeepSeek, twice: cfg.provider.second_look, ahead: whole && talk.is_some(), ask_first: cfg.session.ask_first, elevated, whole, film: cfg.model.film, open_task: cfg.live.open_task, memory: memory.is_some(), records: memory.as_ref().is_some_and(|m| m.records()), english: cfg.lang() == config::Lang::En };

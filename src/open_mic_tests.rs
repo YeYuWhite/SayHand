@@ -15,6 +15,54 @@ fn open(name: &str) -> Rig {
 
 const CLICK: Action = Action::Click { x: 100, y: 100 };
 
+#[tokio::test]
+async fn third_party_handsfree_waits_for_the_pause_and_uses_no_live_verdict() {
+    let mut r = open("custom-handsfree");
+    r.a.cfg.provider.live = crate::config::TRANSCRIBE.into();
+    r.a.cfg.provider.ahead = false;
+    r.a.cfg.model.quick = false;
+    r.said("打开", 0, true);
+    assert!(r.a.flights.is_empty(), "an unfinished phrase must not be acted on");
+    r.said("QQ。", 0, false);
+    assert_eq!(r.a.task.heard, "打开QQ。");
+    assert!(r.asked_now().iter().any(|q| q.0 == "speech" && !q.1), "the selected model receives the completed command directly");
+    assert!(!r.written().contains("\"meant\""), "no cloud speech or auxiliary verdict is required");
+}
+
+#[tokio::test]
+async fn handsfree_final_pause_does_not_restart_a_stopped_task() {
+    let mut r = open("custom-handsfree-stopped");
+    r.a.cfg.provider.live = crate::config::TRANSCRIBE.into();
+    r.a.cfg.provider.ahead = false;
+    r.a.cfg.model.quick = false;
+    r.said("打开QQ", 0, true);
+    r.a.deaf_until = Instant::now() + Duration::from_secs(5);
+    r.a.on_listen(ListenEv::Coming(false));
+    assert!(r.a.flights.is_empty(), "a late pause after stop must not revive speech");
+}
+
+#[tokio::test]
+async fn handsfree_confirmation_waits_for_a_complete_yes_and_stop_still_works() {
+    let mut r = open("custom-handsfree-confirm");
+    r.a.cfg.provider.live = crate::config::TRANSCRIBE.into();
+    r.a.cfg.provider.ahead = false;
+    r.a.cfg.model.quick = false;
+    r.said("发出去。", 900, false);
+    let id = r.flight();
+    r.reply(id, Action::AskConfirm { what: "发送这条消息".into() });
+    assert!(r.a.confirm.is_some());
+    r.a.task.last_heard -= Duration::from_secs(3);
+    r.said("确认", 900, true);
+    assert!(r.a.confirm.is_some(), "a partial phrase is not confirmation");
+    r.a.on_listen(ListenEv::Coming(false));
+    r.a.on_tick();
+    assert!(r.a.confirm.is_none());
+
+    r.a.task.last_heard -= Duration::from_secs(3);
+    r.said("停！", 700, true);
+    assert!(r.a.stopped && r.a.flights.is_empty(), "stop remains local even when more audio is coming");
+}
+
 impl Rig {
     /// Somebody said this for half a second, and since then `ago` ms have passed. `more`: they are speaking already again.
     fn said(&mut self, text: &str, ago: u64, more: bool) {
