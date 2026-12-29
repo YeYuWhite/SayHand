@@ -305,7 +305,9 @@ async fn work(app: &Arc<App>, orders: &mut UnboundedReceiver<Order>) -> End {
         Ok(x) => x,
         Err(e) => return End::Failed(format!("{e:#}")),
     };
-    let args = Args { rest: vec!["--execute".into(), "--start".into()] };
+    // Experimental integration: the GUI is always a dry-run.
+    // The existing CLI still requires an explicit --execute for real input.
+    let args = Args { rest: vec!["--start".into()] };
     let run = AssertUnwindSafe(crate::run(cfg, prompts, args, Some(app.clone()))).catch_unwind();
     tokio::pin!(run);
     let (mut again, mut at_once, mut tick) = (false, false, tokio::time::interval(Duration::from_millis(300)));

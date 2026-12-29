@@ -98,7 +98,7 @@ struct Store(PathBuf);
 impl Store {
     fn usual() -> Result<Self> {
         let home = std::env::var_os("USERPROFILE").context("缺少 USERPROFILE")?;
-        Ok(Self(PathBuf::from(home).join(concat!(".", env!("CARGO_PKG_NAME"))).join("chatgpt.dat")))
+        Ok(Self(PathBuf::from(home).join(crate::key::DATA_DIR).join("chatgpt.dat")))
     }
 
     fn load(&self) -> Result<Option<Saved>> {

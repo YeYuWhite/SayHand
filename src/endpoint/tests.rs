@@ -543,3 +543,14 @@ fn explicit_service_tier_survives_openai_wire_conversion() {
         assert!(body.get("service_tier").is_none());
     }
 }
+
+#[test]
+fn observed_chat_tier_survives_late_usage_without_inventing_missing_tiers() {
+    let mut n = Normalizer::new(Endpoint::ChatCompletions);
+    n.feed(json!({"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}],"service_tier":"default"})).unwrap();
+    n.feed(json!({"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":2}})).unwrap();
+    assert_eq!(n.finish().unwrap()["service_tier"], "default");
+    let mut n = Normalizer::new(Endpoint::ChatCompletions);
+    n.whole(json!({"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]})).unwrap();
+    assert!(n.finish().unwrap().get("service_tier").is_none());
+}

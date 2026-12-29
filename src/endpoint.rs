@@ -573,6 +573,7 @@ struct Normalizer {
     anthropic: BTreeMap<u64, Value>,
     gemini: Vec<Value>,
     usage: Value,
+    service_tier: Option<String>,
     stop: Option<String>,
 }
 
@@ -589,6 +590,7 @@ impl Normalizer {
             anthropic: BTreeMap::new(),
             gemini: vec![],
             usage: json!({}),
+            service_tier: None,
             stop: None,
         }
     }
@@ -644,6 +646,10 @@ impl Normalizer {
         let mut events = vec![];
         match self.endpoint {
             Endpoint::ChatCompletions => {
+                // Billing/status must report the provider's observed tier, not just the requested tier.
+                if let Some(tier) = value["service_tier"].as_str().filter(|s| !s.is_empty()) {
+                    self.service_tier = Some(tier.to_string());
+                }
                 let choice = &value["choices"][0];
                 let delta = &choice["delta"];
                 if let Some(s) = delta["content"].as_str() {
@@ -847,9 +853,11 @@ impl Normalizer {
             "provider_data": {"reasoning_content": self.reasoning, "anthropic": self.anthropic.values().collect::<Vec<_>>(), "gemini": self.gemini}}),
         ];
         output.extend(self.calls.values().map(|c| json!({"type": "function_call", "id": c.id, "call_id": c.id, "name": c.name, "arguments": if c.args.is_empty() { "{}" } else { &c.args }, "provider_data": {"thoughtSignature": c.signature}})));
-        Ok(
-            json!({"id": self.id, "status": status, "output": output, "usage": usage, "error": if status == "completed" { Value::Null } else { json!({"message": format!("API completion: {stop}")}) }}),
-        )
+        let mut answer = json!({"id": self.id, "status": status, "output": output, "usage": usage, "error": if status == "completed" { Value::Null } else { json!({"message": format!("API completion: {stop}")}) }});
+        if let Some(tier) = &self.service_tier {
+            answer["service_tier"] = json!(tier);
+        }
+        Ok(answer)
     }
 }
 

@@ -111,6 +111,7 @@ impl Worker {
                         return r;
                     }
                     // it had been there for a while, and may have been dead all the time
+                    so_far(String::new());
                     line = None;
                     self.serve(&mut line, &mut sound, &mut heard, &mut seconds, &so_far).await
                 } => Some(r),
@@ -160,6 +161,7 @@ impl Worker {
         let (mut told, mut open, mut ended) = (0, true, None);
         let before = *seconds;
         let (mut words, mut item) = (String::new(), None);
+        let (mut preview_item, mut preview_revision): (Option<String>, u64) = (None, 0);
         loop {
             // nothing leaves this computer before somebody has said something
             if told == 0 && heard.len() > SILENCE && !speaks(heard) {
@@ -198,6 +200,19 @@ impl Worker {
                     words += e["delta"].as_str().unwrap_or("");
                     if ended.is_none() {
                         so_far(words.trim_start().into());
+                    }
+                }
+                // Local recognizers emit whole, revisable snapshots, not append-only deltas.
+                // The caller displays these as drafts until the official completed event.
+                "sayhand.input_audio_transcription.preview" if ended.is_none() => {
+                    if e["committed"].as_bool() != Some(false) { continue; }
+                    if let (Some(id), Some(revision), Some(text)) = (e["item_id"].as_str(), e["revision"].as_u64(), e["text"].as_str()) {
+                        if preview_item.as_deref().is_none_or(|old| old == id) && revision > preview_revision {
+                            preview_item = Some(id.into());
+                            preview_revision = revision;
+                            words = text.into();
+                            so_far(words.clone());
+                        }
                     }
                 }
                 "input_audio_buffer.committed" => item = e["item_id"].as_str().map(String::from),
@@ -360,6 +375,43 @@ mod tests {
         d.say(vec![vec![0; RATE as usize * 4], speech(0.5)]).await.unwrap();
         let n = got.recv().await.unwrap()["sentence"].as_u64().unwrap() as usize;
         assert!((RATE as usize / 2..RATE as usize).contains(&n), "{n}");
+    }
+
+    /// The real Python loopback bridge is exercised in CI, using a synthetic recognizer and PCM.
+    /// A fast unit-test run doesn't require Python; the integration job sets the environment flag.
+    #[tokio::test]
+    async fn local_python_bridge_snapshots_then_final() {
+        if std::env::var_os("SAYHAND_TEST_PYTHON_BRIDGE").is_none() {
+            eprintln!("SKIP cross-language test: set SAYHAND_TEST_PYTHON_BRIDGE=1");
+            return;
+        }
+        use std::{io::{BufRead, BufReader}, process::{Child, Command, Stdio}};
+        struct Bridge(Child);
+        impl Drop for Bridge { fn drop(&mut self) { let _ = self.0.kill(); let _ = self.0.wait(); } }
+        let mut bridge = Bridge(Command::new("python").arg("-u").arg("tools/local_stream_asr/serve_test.py")
+            .stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().expect("start local test bridge"));
+        let output = bridge.0.stdout.take().unwrap();
+        let mut reader = BufReader::new(output);
+        let mut address = String::new();
+        reader.read_line(&mut address).unwrap();
+        let port = address.trim().parse::<u16>().expect("test bridge advertised loopback port");
+        let url = format!("http://127.0.0.1:{port}/v1");
+        let d = desk("python-bridge", &url);
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (preview_tx, mut preview_rx) = mpsc::unbounded_channel();
+        let done = d.along.write(rx, move |p| { let _ = preview_tx.send(p); });
+        let input = async {
+            tx.send(speech(0.5)).unwrap();
+            assert_eq!(tokio::time::timeout(Duration::from_secs(8), preview_rx.recv()).await.unwrap().unwrap(), "open a");
+            tx.send(speech(0.5)).unwrap();
+            assert_eq!(tokio::time::timeout(Duration::from_secs(8), preview_rx.recv()).await.unwrap().unwrap(), "open app");
+            // No final result is possible until the real client commits the audio stream.
+            drop(tx);
+        };
+        let (said, ()) = tokio::time::timeout(Duration::from_secs(25), async { tokio::join!(done, input) }).await.expect("bounded local bridge test");
+        let said = said.unwrap();
+        assert_eq!(said.text, "open the app");
+        assert_eq!(said.before.as_deref(), Some("open app"));
     }
 
     #[tokio::test]

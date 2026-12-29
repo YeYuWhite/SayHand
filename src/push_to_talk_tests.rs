@@ -62,6 +62,40 @@ async fn a_typed_line_is_all_for_us_and_complete() {
     assert!(r.log().contains("打开记事本\n再写上你好\n"), "{}", r.log());
 }
 
+#[tokio::test]
+async fn speech_preview_is_display_only_and_final_submits_once() {
+    let mut r = held_in_pieces("preview-final");
+    r.a.cfg.provider.ahead = true;
+    let id = r.press();
+    r.a.on(Ev::SpeechPreview(id, "打开记事本".into()));
+    assert!(r.a.listening_line().contains("打开记事本"));
+    assert!(r.a.bar().unwrap().text.contains("打开记事本"));
+    assert!(r.a.task.heard.is_empty() && r.a.flights.is_empty() && r.presses().is_empty());
+    r.a.on(Ev::SpeechPreview(id, "不要打开记事本".into()));
+    assert!(r.a.listening_line().contains("不要打开记事本"));
+    assert!(r.a.task.heard.is_empty() && r.a.flights.is_empty());
+    r.written_down(id, Ok("打开计算器"));
+    assert_eq!(r.a.task.heard, "打开计算器");
+    assert_eq!(r.whys(), ["speech"]);
+    assert!(r.a.speech_preview().is_none());
+    r.a.on(Ev::SpeechPreview(id, "旧的预览".into()));
+    r.written_down(id, Ok("重复提交"));
+    assert_eq!(r.a.task.heard, "打开计算器");
+    assert_eq!(r.whys(), ["speech"]);
+}
+
+#[tokio::test]
+async fn speech_preview_is_cleared_on_stop_and_does_not_dispatch() {
+    let mut r = held_in_pieces("preview-stop");
+    let id = r.press();
+    r.a.on(Ev::SpeechPreview(id, "打开记事本".into()));
+    r.a.talks.clear(); // the existing stop button and double-Esc both clear talks
+    r.a.on(Ev::SpeechPreview(id, "旧的预览".into()));
+    r.written_down(id, Ok("晚到的结果"));
+    assert!(r.a.speech_preview().is_none());
+    assert!(r.a.task.heard.is_empty() && r.a.flights.is_empty() && r.presses().is_empty());
+}
+
 /// The key goes down, the user talks for a while, and lets go: nothing of what is being done waits for that.
 #[tokio::test]
 async fn the_work_goes_on_while_the_user_talks_and_the_rest_waits_for_the_words() {

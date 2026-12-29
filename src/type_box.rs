@@ -14,6 +14,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::w;
 
+mod draft;
+pub use draft::DraftEvent;
+use draft::DraftState;
+
 /// How many are open. What is typed into it is not the user taking over, and the work does not go on beside it.
 static OPEN: AtomicU32 = AtomicU32::new(0);
 
@@ -69,6 +73,28 @@ struct Inner {
     hint: Vec<u16>,
     sizes: Sizes,
     on: Rc<dyn Fn(Said)>,
+    drafts: Option<Rc<dyn Fn(DraftEvent)>>,
+    draft: RefCell<DraftState>,
+}
+
+impl Inner {
+    // Drop the borrow before the callback: Windows messages can re-enter this thread.
+    fn observe(&self, event: impl FnOnce(&mut DraftState) -> Option<DraftEvent>) {
+        if let Some(on) = &self.drafts {
+            let event = event(&mut self.draft.borrow_mut());
+            if let Some(event) = event {
+                on(event);
+            }
+        }
+    }
+
+    unsafe fn changed(&self) {
+        if self.drafts.is_some() && !COMPOSES.get() {
+            // Reading the native field can re-enter; do it outside the state borrow.
+            let now = unsafe { text(self.edit) };
+            self.observe(|d| d.changed(now));
+        }
+    }
 }
 
 thread_local! {
@@ -103,6 +129,13 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 }
                 LRESULT(0)
             }
+            // Only our own EDIT may supply draft snapshots.
+            WM_COMMAND if (w.0 >> 16) as u32 == EN_CHANGE => {
+                if let Some(i) = inner() && l.0 == i.edit.0 as isize {
+                    i.changed();
+                }
+                LRESULT(0)
+            }
             WM_TIMER if w.0 == APPEAR => {
                 let _ = KillTimer(Some(h), APPEAR);
                 let _ = SetLayeredWindowAttributes(h, COLORREF(0), 255, LWA_ALPHA);
@@ -122,8 +155,11 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
 unsafe extern "system" fn edit_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe {
         match m {
-            WM_IME_STARTCOMPOSITION | WM_IME_ENDCOMPOSITION => {
-                COMPOSES.set(m == WM_IME_STARTCOMPOSITION);
+            WM_IME_STARTCOMPOSITION => {
+                COMPOSES.set(true);
+                if let Some(i) = inner() {
+                    i.observe(|d| d.composing(true));
+                }
                 let _ = InvalidateRect(Some(h), None, true);
             }
             WM_MOUSEWHEEL => {
@@ -134,6 +170,15 @@ unsafe extern "system" fn edit_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
             _ => {}
         }
         let r = CallWindowProcW(USUAL.get(), h, m, w, l);
+        if m == WM_IME_ENDCOMPOSITION {
+            // Suppress any synchronous EN_CHANGE until the native EDIT has handled END.
+            COMPOSES.set(false);
+            if let Some(i) = inner() {
+                i.observe(|d| d.composing(false));
+                i.changed();
+            }
+            let _ = InvalidateRect(Some(h), None, true);
+        }
         if m == WM_PAINT
             && !COMPOSES.get()
             && GetWindowTextLengthW(h) == 0
@@ -236,12 +281,24 @@ impl Drop for TypeBox {
 
 /// `at`: its top left corner on the desktop. `font`: in pixels. `hint` is there until something is typed.
 pub fn open(at: (i32, i32), sizes: Sizes, font: f32, hint: &str, on: impl Fn(Said) + Send + 'static) -> Result<(TypeBox, Room)> {
+    open_impl(at, sizes, font, hint, on, None)
+}
+
+/// Opt-in local observer. Callback runs on the input-box UI thread; it must not block.
+/// This does not read candidate data, or type into another program.
+#[allow(dead_code)]
+pub fn open_observed(at: (i32, i32), sizes: Sizes, font: f32, hint: &str, on: impl Fn(Said) + Send + 'static, drafts: impl Fn(DraftEvent) + Send + 'static) -> Result<(TypeBox, Room)> {
+    open_impl(at, sizes, font, hint, on, Some(Box::new(drafts)))
+}
+
+fn open_impl(at: (i32, i32), sizes: Sizes, font: f32, hint: &str, on: impl Fn(Said) + Send + 'static, drafts: Option<Box<dyn Fn(DraftEvent) + Send>>) -> Result<(TypeBox, Room)> {
     let (tx, rx) = std::sync::mpsc::channel();
     let hint = hint.encode_utf16().collect();
     std::thread::spawn(move || {
         let before = unsafe { GetForegroundWindow() };
         let on: Rc<dyn Fn(Said)> = Rc::new(on);
-        let made = unsafe { make(at, sizes, font, hint, on.clone()) };
+        let drafts = drafts.map(|f| -> Rc<dyn Fn(DraftEvent)> { Rc::new(f) });
+        let made = unsafe { make(at, sizes, font, hint, on.clone(), drafts) };
         let ok = made.as_ref().map(|h| (TypeBox { thread: unsafe { GetCurrentThreadId() }, window: h.0 as isize, at: Cell::default() }, ROOM.get())).map_err(|e| anyhow::anyhow!("{e:#}"));
         if made.is_ok() {
             OPEN.fetch_add(1, Ordering::Relaxed);
@@ -264,12 +321,13 @@ pub fn open(at: (i32, i32), sizes: Sizes, font: f32, hint: &str, on: impl Fn(Sai
             let _ = DeleteObject(BRUSH.take().into());
         }
         OPEN.fetch_sub(1, Ordering::Relaxed);
+        i.observe(|d| d.finish(line.clone()));
         on(Said::Line(line));
     });
     rx.recv().context("输入框的线程退出")?
 }
 
-unsafe fn make((x, y): (i32, i32), sizes: Sizes, font: f32, hint: Vec<u16>, on: Rc<dyn Fn(Said)>) -> Result<HWND> {
+unsafe fn make((x, y): (i32, i32), sizes: Sizes, font: f32, hint: Vec<u16>, on: Rc<dyn Fn(Said)>, drafts: Option<Rc<dyn Fn(DraftEvent)>>) -> Result<HWND> {
     unsafe {
         let module = GetModuleHandleW(None)?;
         let class = w!("sayhand line");
@@ -295,7 +353,7 @@ unsafe fn make((x, y): (i32, i32), sizes: Sizes, font: f32, hint: Vec<u16>, on: 
         SendMessageW(edit, WM_SETFONT, Some(WPARAM(letters.0 as usize)), Some(LPARAM(0)));
         let usual = SetWindowLongPtrW(edit, GWLP_WNDPROC, edit_proc as *const () as isize);
         USUAL.set(std::mem::transmute::<isize, WNDPROC>(usual));
-        let i = Rc::new(Inner { edit, letters, hint, sizes, on });
+        let i = Rc::new(Inner { edit, letters, hint, sizes, on, drafts, draft: RefCell::default() });
         ROOM.set(Room { long: false, rows: 1, row });
         place(&i, ROOM.get());
         INNER.set(Some(i));
@@ -320,7 +378,7 @@ unsafe fn serve(edit: HWND) -> Option<String> {
     unsafe {
         while GetMessageW(&mut m, None, 0, 0).as_bool() {
             // while an input method is at work it gets these keys, and they come under another name
-            if m.message == WM_KEYDOWN && m.hwnd == edit {
+            if m.message == WM_KEYDOWN && m.hwnd == edit && !COMPOSES.get() {
                 match VIRTUAL_KEY(m.wParam.0 as u16) {
                     VK_ESCAPE => return None,
                     VK_RETURN if GetKeyState(VK_SHIFT.0 as i32) >= 0 => {

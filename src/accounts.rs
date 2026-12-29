@@ -571,7 +571,7 @@ impl Accounts {
         }
         let safe = Safe::usual().ok_or_else(|| NO_HOME.to_string())?;
         let (settings, _, _) = self.custom_settings(&form, &safe)?;
-        let cfg = Config::from_text(&settings)?;
+        let cfg = Config::from_text(&settings)?.beside(&self.0.0);
         let (url, model, endpoint, header, key) = if speech {
             let to = cfg.transcriber()?;
             let input = if !form.speech_key.trim().is_empty() { &form.speech_key }
@@ -713,6 +713,165 @@ mod tests {
         assert_ne!(first, second);
         assert_eq!(fixture.safe.get(&first).as_deref(), Some("unit-test-primary"));
         assert_eq!(fixture.safe.get(&second).as_deref(), Some("unit-test-second"));
+    }
+
+    #[test]
+    fn rekeying_a_destination_and_case_edit_never_overwrite_another_slot() {
+        let fixture = CustomFixture::new("destination-rotation");
+        fixture.accounts.save_custom_in(CustomFixture::form(), &fixture.safe).unwrap();
+        let first = fixture.accounts.config().provider.key_env;
+        let mut form = CustomFixture::form();
+        form.name = "FIXTURE".into();
+        form.key.clear();
+        fixture.accounts.save_custom_in(form, &fixture.safe).unwrap();
+        assert_eq!(fixture.accounts.config().provider.name, "fixture");
+        assert_eq!(fixture.accounts.config().provider.key_env, first);
+        let mut form = CustomFixture::form();
+        form.url = "https://new.example.test/v1".into();
+        form.key = "synthetic-rotated-key".into();
+        fixture.accounts.save_custom_in(form, &fixture.safe).unwrap();
+        let second = fixture.accounts.config().provider.key_env;
+        assert_ne!(first, second);
+        assert_eq!(fixture.safe.get(&first).as_deref(), Some("unit-test-primary"));
+        assert_eq!(fixture.safe.get(&second).as_deref(), Some("synthetic-rotated-key"));
+    }
+
+    #[test]
+    fn gui_rekey_does_not_overwrite_an_inherited_official_slot() {
+        let fixture = CustomFixture::new("legacy-slot-isolation");
+        let p = "provider.fixture".to_string();
+        fixture.accounts.write(vec![
+            ("model".into(), "provider", text("fixture")),
+            (p.clone(), "api", text("openai")),
+            (p.clone(), "url", text("https://example.test/v1")),
+            (p, "key_env", text("OPENAI_API_KEY")),
+        ]).unwrap();
+        fixture.safe.put("OPENAI_API_KEY", "synthetic-official-key").unwrap();
+        let before = read_text(&fixture.accounts.0.settings()).unwrap();
+        let mut form = CustomFixture::form();
+        form.key.clear();
+        assert!(fixture.accounts.save_custom_in(form, &fixture.safe).is_err());
+        assert_eq!(read_text(&fixture.accounts.0.settings()).unwrap(), before);
+        fixture.accounts.save_custom_in(CustomFixture::form(), &fixture.safe).unwrap();
+        let current = fixture.accounts.config().provider.key_env;
+        assert_ne!(current, "OPENAI_API_KEY");
+        assert_eq!(fixture.safe.get("OPENAI_API_KEY").as_deref(), Some("synthetic-official-key"));
+        assert_eq!(fixture.safe.get(&current).as_deref(), Some("unit-test-primary"));
+    }
+
+    /// This test uses the real local save/reload route, encrypts only synthetic credentials into a
+    /// temporary Safe, and runs production Vision sender against a loopback-only fake provider.
+    /// No desktop capture, real secrets, external endpoints, or model execution are involved.
+    #[tokio::test]
+    async fn saved_custom_profiles_drive_real_vision_requests_and_observed_tiers() {
+        use crate::action::ACT;
+        use crate::auth::Auth;
+        use crate::config::Budget;
+        use crate::ledger::Ledger;
+        use crate::prompts::{Case, Prompts};
+        use crate::vision::{Ask, ModelEv, Vision};
+        use std::sync::{Arc, Mutex};
+
+        let fixture = CustomFixture::new("saved-wire-roundtrip");
+        let mut slots = Vec::new();
+        // Keep a blank-tier case as well as requested tiers that differ from the mock's actual tier.
+        for (name, protocol, effort, requested_tier, used_tier, fake_key) in [
+            ("responses-profile", Endpoint::Responses, "high", "priority", "default", "synthetic-responses-key"),
+            ("chat-profile", Endpoint::ChatCompletions, "xhigh", "flex", "default", "synthetic-chat-key"),
+            ("defaults-profile", Endpoint::ChatCompletions, "", "", "default", "synthetic-defaults-key"),
+        ] {
+            let args = r#"{"steps":[{"do":"click","x":10,"y":20}]}"#;
+            let response = match protocol {
+                Endpoint::Responses => vec![
+                    json!({"type":"response.output_item.added","item":{"type":"function_call","id":"f","call_id":"c","name":ACT}}),
+                    json!({"type":"response.function_call_arguments.done","item_id":"f","arguments":args}),
+                    json!({"type":"response.completed","response":{"id":"r","status":"completed","service_tier":used_tier,"usage":{"input_tokens":10,"output_tokens":2}}}),
+                ],
+                Endpoint::ChatCompletions => vec![
+                    json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c","function":{"name":ACT,"arguments":args}}]},"finish_reason":"tool_calls"}],"service_tier":used_tier}),
+                    json!({"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":2}}),
+                ],
+                _ => unreachable!(),
+            };
+            let response: String = response.iter().map(|line| format!("data:{line}\n\n")).collect();
+            let received = Arc::new(Mutex::new(Vec::<String>::new()));
+            let captured = received.clone();
+            let url = crate::chatgpt::tests::server(move |request| {
+                captured.lock().unwrap().push(request.to_string());
+                (200, response.clone())
+            }).await;
+            // This is the same JSON shape as the local WebView save-custom bridge.
+            let form: CustomAccount = serde_json::from_value(json!({
+                "name": name, "url": format!("{}gateway/v1", url), "endpoint": protocol.name(),
+                "model": "gpt-6-synthetic", "key": fake_key, "effort": effort,
+                "tier": requested_tier, "max_output_tokens": 2048, "speech_mode": "off",
+            })).unwrap();
+            fixture.accounts.save_custom_in(form, &fixture.safe).unwrap();
+            let cfg = Config::load(&fixture.accounts.0.settings(), None, None).unwrap();
+            let p = cfg.provider;
+            assert_eq!(p.name, name);
+            assert_eq!(p.endpoint, protocol);
+            assert_eq!(p.effort, effort);
+            assert_eq!(p.tier, requested_tier);
+            assert_eq!(p.max_output_tokens, Some(2048));
+            assert!(!p.websocket);
+            assert_ne!(p.key_env, "OPENAI_API_KEY");
+            let secret = fixture.safe.get(&p.key_env).unwrap();
+            assert_eq!(secret, fake_key);
+            let settings = read_text(&fixture.accounts.0.settings()).unwrap();
+            assert!(!settings.contains(fake_key));
+            let sealed = std::fs::read(fixture.accounts.0.0.join("safe").join(format!("{}.dat", p.key_env))).unwrap();
+            assert!(!sealed.windows(fake_key.len()).any(|b| b == fake_key.as_bytes()));
+            slots.push((name, p.key_env.clone(), fake_key));
+
+            // Bypass system/environment proxies: this mock must never be reached via the network.
+            let http = reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
+                .timeout(Duration::from_secs(5)).build().unwrap();
+            let ledger = Ledger::open(&fixture.accounts.0.0.join(format!("{name}.jsonl")), Budget::default(), p.price.clone()).unwrap();
+            let hold = ledger.hold(&p.model, &p.tier, 1).unwrap();
+            let vision = Vision { http, auth: Auth::Key(Key::from(&p.key_env, &secret).unwrap()), provider: p, quality: 85, prompts: Arc::<Prompts>::default(), case: Case::default(), line: None };
+            let ask = Ask { frame: Some(Arc::new(crate::frame::tests::flat(64, 36, 9))), size: (64, 36), ..Ask::quick("Synthetic test only".into(), (false, false)) };
+            let mut action = None;
+            let mut ended = None;
+            tokio::time::timeout(Duration::from_secs(10), vision.ask(ask, hold, |_, event| {
+                match event {
+                    ModelEv::Call { action: value, .. } => action = Some(value.describe()),
+                    ModelEv::End { tier, tokens, .. } => ended = Some((tier, tokens)),
+                    ModelEv::Failed(why) => panic!("synthetic provider failed: {why}"),
+                    _ => {}
+                }
+            })).await.unwrap();
+            assert_eq!(action.as_deref(), Some("click(10, 20)"));
+            assert_eq!(ended, Some((used_tier.to_string(), 12)));
+            let received = received.lock().unwrap();
+            assert_eq!(received.len(), 1);
+            let (head, body) = received[0].split_once("\r\n\r\n").unwrap();
+            let head = head.to_ascii_lowercase();
+            let wire: Value = serde_json::from_str(body).unwrap();
+            let route = if protocol == Endpoint::Responses { "responses" } else { "chat/completions" };
+            assert!(head.starts_with(&format!("post /gateway/v1/{route} ")));
+            assert!(head.contains(&format!("authorization: bearer {fake_key}")));
+            assert_eq!(wire["model"], "gpt-6-synthetic");
+            assert_eq!(wire["stream"], true);
+            assert_eq!(wire.get("service_tier").and_then(Value::as_str), if requested_tier.is_empty() { None } else { Some(requested_tier) });
+            if protocol == Endpoint::Responses {
+                assert_eq!(wire["reasoning"]["effort"], effort);
+                assert_eq!(wire["max_output_tokens"], 2048);
+                assert_eq!(wire["store"], false);
+                assert!(wire["input"][0]["content"].as_array().unwrap().iter().any(|p| p["type"] == "input_image"));
+            } else {
+                assert_eq!(wire.get("reasoning_effort").and_then(Value::as_str), if effort.is_empty() { None } else { Some(effort) });
+                assert_eq!(wire["max_completion_tokens"], 2048);
+                assert!(wire["messages"].as_array().unwrap().iter().any(|m| m["content"].as_array().is_some_and(|parts| parts.iter().any(|p| p["type"] == "image_url"))));
+            }
+        }
+        let cfg = Config::load(&fixture.accounts.0.settings(), None, None).unwrap();
+        for (name, slot, fake_key) in &slots {
+            assert_eq!(cfg.named(name).unwrap().key_env, *slot);
+            assert_eq!(fixture.safe.get(slot).as_deref(), Some(*fake_key));
+        }
+        let unique: std::collections::BTreeSet<_> = slots.iter().map(|(_, key, _)| key).collect();
+        assert_eq!(unique.len(), slots.len());
     }
 
     #[test]

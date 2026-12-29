@@ -54,6 +54,8 @@ impl Key {
 }
 
 /// The keys entered in the settings window, each in a file of its own that only this Windows user on this machine can read.
+// This integration preview must not share credential or memory files with installed SayHand.
+pub(crate) const DATA_DIR: &str = ".sayhand-integration-preview";
 pub struct Safe(PathBuf);
 
 impl Safe {
@@ -61,7 +63,7 @@ impl Safe {
     pub fn at(folder: PathBuf) -> Self { Self(folder) }
 
     pub fn usual() -> Option<Self> {
-        Some(Self(PathBuf::from(std::env::var_os("USERPROFILE")?).join(concat!(".", env!("CARGO_PKG_NAME")))))
+        Some(Self(PathBuf::from(std::env::var_os("USERPROFILE")?).join(DATA_DIR)))
     }
 
     /// Other things that belong to the user and not to one version of the program are here as well.

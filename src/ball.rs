@@ -7,7 +7,9 @@ use crate::annotate::{Draw, Measure, Rgb};
 use crate::annotate_window::{D2, Dib};
 use crate::overlay::{Bar, Pointer, Press, StopButton, display, scaling};
 use crate::trouble::Trouble;
-use crate::type_box::{self, Room, Said, Sizes, TypeBox};
+use crate::type_box::{self, DraftEvent, Room, Said, Sizes, TypeBox};
+mod draft_preview;
+use draft_preview::{Preview, Outcome, ACTIVE_STATUS_ROW};
 use crate::ui::{Face, Front, t};
 use anyhow::{Context, Result};
 use std::cell::Cell;
@@ -160,6 +162,7 @@ struct State {
     hint: Option<(String, Instant)>,
     trouble: Option<(Trouble, Instant)>,
     typing: Option<Room>,
+    preview: Preview,
     /// What the last task was called.
     last: String,
     /// When the user stopped it, and what was to be seen then.
@@ -176,7 +179,15 @@ impl State {
         let mut look = match (&self.engine, &self.stopped) {
             (Engine::Off, _) => return None,
             (Engine::Trouble { text, button, why }, _) => return Some(Look { note: why.clone(), ..Look::words(text, Right::Mend(button.clone()), Pose::Off) }),
-            _ if self.typing.is_some() => return Some(Look { typing: self.typing, mic: !f.typed_only && !f.mic, ..Look::ball(Pose::Rest) }),
+            _ if self.typing.is_some() => {
+                let phase = self.preview.phase().unwrap_or_default();
+                let note = if phase.composing {
+                    format!("{} · {}", t("组字中", "Composing"), phase.chars)
+                } else {
+                    format!("{} · {}", t("草稿", "Draft"), phase.chars)
+                };
+                return Some(Look { typing: self.typing, note, mic: !f.typed_only && !f.mic, ..Look::ball(Pose::Rest) });
+            }
             (_, Some((at, was))) if fresh(*at, PRESSED_FOR) => return Some(was.clone()),
             (_, Some((at, _))) if fresh(*at, STOPPED_STAYS) => return Some(Look::words(t("已停止", "Stopped"), Right::Nothing, Pose::Off)),
             (Engine::Starting, _) => Look::ball(Pose::Think),
@@ -319,7 +330,14 @@ fn layout(l: &Look, m: &impl Measure, k: f32) -> Layout {
     if let Some(r) = &l.typing {
         let (w, h) = (if r.long { LONG } else { SHORT }, HIGH + (r.rows - 1) as f32 * r.row as f32 / k);
         let mic = l.mic.then_some([w - 7.0 - MIC, h - 7.0 - MIC, MIC, MIC]);
-        return Layout { w, h, top: TOP, text: String::new(), text_w: 0.0, note: String::new(), note_at: [0.0; 4], mic, cross: (w + CROSS_AT.0, CROSS_AT.1), buttons: vec![] };
+        let (extra, note_at) = if l.note.is_empty() {
+            (0.0, [0.0; 4])
+        } else {
+            // Reserve a separate row below the native field and microphone.
+            let (nw, nh) = m.text(&l.note, FONT * k, (w - WORDS - 10.0) * k);
+            (ACTIVE_STATUS_ROW, [WORDS, h + 1.0, (nw / k + 1.0).min(w - WORDS - 10.0), (nh / k).min(ACTIVE_STATUS_ROW - 2.0)])
+        };
+        return Layout { w, h: h + extra, top: TOP, text: String::new(), text_w: 0.0, note: l.note.clone(), note_at, mic, cross: (w + CROSS_AT.0, CROSS_AT.1), buttons: vec![] };
     }
     let wide = |s: &str| m.text(s, FONT * k, 1e4).0 / k;
     let (mut text, mut note) = (l.text.clone(), l.note.clone());
@@ -862,8 +880,8 @@ enum Cmd {
     Hint(String),
     Pressed(Press),
     /// What the user types needs so much room, and what they have typed.
-    Room(Room),
-    Typed(Option<String>),
+    Room(u64, Room),
+    Draft(u64, DraftEvent),
     Hide(bool),
     /// It comes from here on the desktop, so large: middle and side of its picture.
     From((f32, f32), f32),
@@ -992,7 +1010,7 @@ impl Stage {
     fn new(buttons: StopButton, own: Sender<Cmd>, wish: Box<dyn Fn(Wish)>) -> Result<Self> {
         let [x0, y0, x1, y1] = display((0, 0));
         let k = scaling((0, 0));
-        let state = State { face: Face::default(), engine: Engine::Off, note: None, done: None, hint: None, trouble: None, typing: None, last: String::new(), stopped: None, hidden: false };
+        let state = State { face: Face::default(), engine: Engine::Off, note: None, done: None, hint: None, trouble: None, typing: None, preview: Preview::default(), last: String::new(), stopped: None, hidden: false };
         let d2 = D2::new()?;
         let layout = layout(&Look::ball(Pose::Rest), &d2, k);
         Ok(Self {
@@ -1110,6 +1128,7 @@ impl Stage {
             }
             Cmd::Engine(e) => {
                 if e != Engine::On {
+                    self.stop_typing();
                     self.state.face = Face::default();
                     self.flight.stays = false;
                     self.flight.leave(self.home(now), now);
@@ -1134,6 +1153,7 @@ impl Stage {
             Cmd::Hide(yes) => {
                 self.state.hidden = yes;
                 if yes {
+                    self.stop_typing();
                     self.state.stopped = None;
                 }
             }
@@ -1158,17 +1178,22 @@ impl Stage {
                 }
                 (self.wish)(what.map_or(Wish::Press(p), |x| Wish::Mend(x.0)));
             }
-            Cmd::Room(r) => {
-                if let Some(was) = self.state.typing.replace(r) {
+            Cmd::Room(id, r) => {
+                if self.state.preview.accepts(id) && let Some(was) = self.state.typing {
+                    self.state.typing = Some(r);
                     self.wobbled = Some((now, r.long != was.long));
-                } else {
-                    self.state.typing = None;
                 }
             }
-            Cmd::Typed(line) => {
-                self.stop_typing();
-                if let Some(line) = line {
-                    (self.wish)(Wish::Line(line));
+            Cmd::Draft(id, event) => {
+                match self.state.preview.receive(id, event) {
+                    Outcome::Ignore | Outcome::Update => {}
+                    Outcome::Close => self.stop_typing(),
+                    Outcome::Submit(line) => {
+                        self.stop_typing();
+                        self.state.note = Some((t("已提交", "Submitted").into(), now));
+                        // The explicit Submitted event is the sole dispatch path for this field.
+                        (self.wish)(Wish::Line(line));
+                    }
                 }
             }
             Cmd::Quit => {}
@@ -1184,19 +1209,27 @@ impl Stage {
         let (k, wide) = (self.k, self.screen[2] as f32 / self.k - 24.0);
         let sizes = Sizes { short: ((SHORT - WORDS - SIDE) * k) as i32, long: ((LONG.min(wide) - WORDS - SIDE) * k) as i32, rows: ROWS };
         let at = (self.screen[0] + self.screen[2] / 2 + ((WORDS - SHORT / 2.0) * k) as i32, self.screen[1] + ((TOP + 12.0) * k) as i32);
+        let id = self.state.preview.start();
         let said = move |s| {
-            let _ = own.send(match s {
-                Said::Room(r) => Cmd::Room(r),
-                Said::Line(l) => Cmd::Typed(l),
-            });
+            // The observed field emits Submitted/Canceled separately. Ignore the legacy Line
+            // callback to prevent sending a final line twice.
+            if let Said::Room(r) = s {
+                let _ = own.send(Cmd::Room(id, r));
+            }
         };
-        match type_box::open(at, sizes, FONT * k, hint, said) {
+        let own = self.own.clone();
+        let drafts = move |event| { let _ = own.send(Cmd::Draft(id, event)); };
+        match type_box::open_observed(at, sizes, FONT * k, hint, said, drafts) {
             Ok((b, room)) => (self.typing, self.state.typing) = (Some(b), Some(room)),
-            Err(e) => self.state.told(Front::Note(format!("{e:#}"))),
+            Err(e) => {
+                self.state.preview.close();
+                self.state.told(Front::Note(format!("{e:#}")));
+            }
         }
     }
 
     fn stop_typing(&mut self) {
+        self.state.preview.close();
         (self.typing, self.state.typing) = (None, None);
     }
 
@@ -1307,7 +1340,7 @@ impl Stage {
         }
         if !l.note.is_empty() {
             let [x, y, w, h] = l.note_at;
-            all.push((words(&mut self.d2, &l.note, w, h, if l.text.is_empty() { INK } else { SUB }, k, false, WHITE)?, [x, y]));
+            all.push((words(&mut self.d2, &l.note, w, h, if l.text.is_empty() && l.note_at[1] < HIGH { INK } else { SUB }, k, false, WHITE)?, [x, y]));
         }
         for (p, [x, y, w, h], text) in l.buttons.iter().filter(|b| !b.2.is_empty()) {
             let (color, on) = if *p == Press::No { (INK, SOFT) } else { (WHITE, DARK) };
@@ -1328,8 +1361,9 @@ impl Stage {
         self.rests = !moving;
         let Some(look) = self.look.clone() else { return };
         if let (Some(b), Some(r)) = (&self.typing, &look.typing) {
-            let (corner, size) = self.place(now);
-            b.show(field(corner, size, r.row, self.k));
+            let (corner, (w, h)) = self.place(now);
+            let extra = if look.note.is_empty() { 0.0 } else { ACTIVE_STATUS_ROW };
+            b.show(field(corner, (w, (h - extra).max(HIGH)), r.row, self.k));
         }
         if rested && !moving && !back && was == self.out {
             return;
@@ -1480,7 +1514,7 @@ mod tests {
     }
 
     fn state(face: Face) -> State {
-        State { face, engine: Engine::On, note: None, done: None, hint: None, trouble: None, typing: None, last: String::new(), stopped: None, hidden: false }
+        State { face, engine: Engine::On, note: None, done: None, hint: None, trouble: None, typing: None, preview: Preview::default(), last: String::new(), stopped: None, hidden: false }
     }
 
     fn bar(text: &str, stop: bool, moves: bool) -> Option<Bar> {
@@ -1604,6 +1638,26 @@ mod tests {
             assert!(areas[1].0 == Press::Field && f[0] > areas[1].1[0] && f[1] > areas[1].1[1] && f[3] < areas[1].1[3]);
             assert!((f[3] - f[1] - 19 * rows as i32).abs() <= 1, "every line is to be seen: {f:?}");
         }
+    }
+
+    #[test]
+    fn draft_status_row_does_not_cover_native_edit() {
+        let mut s = State { typing: Some(Room { long: false, rows: 1, row: 19 }), ..state(Face::default()) };
+        let id = s.preview.start();
+        let now = Instant::now();
+        let initial = s.look(now).unwrap();
+        assert!(!initial.note.is_empty());
+        assert_eq!(s.preview.receive(id, DraftEvent::Draft("你好".into())), Outcome::Update);
+        let draft = s.look(now).unwrap();
+        assert_ne!(initial.note, draft.note);
+        assert_eq!(s.preview.receive(id, DraftEvent::Composing(true)), Outcome::Update);
+        let composing = s.look(now).unwrap();
+        assert_ne!(composing.note, draft.note);
+        let composition_layout = layout(&composing, &Even, 1.0);
+        let (w, h) = (composition_layout.w, composition_layout.h);
+        let edit = field((0.0, 0.0), (w, h - ACTIVE_STATUS_ROW), 19, 1.0);
+        assert!(edit[3] as f32 <= composition_layout.note_at[1]);
+        assert!((edit[3] - edit[1] - 19).abs() <= 1);
     }
 
     #[test]
