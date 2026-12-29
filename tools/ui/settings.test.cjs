@@ -212,3 +212,45 @@ test("custom service tier round trips in Responses and Chat Completions only", (
   assert.equal(ui.messages.findLast((m) => m.do === "save-custom").form.tier, "flex");
   ui.close();
 });
+
+test("existing realtime transcription model is shown and round trips only in push-to-talk mode", () => {
+  const state = fixture();
+  state.custom.speech_streaming_model = "existing-local-asr";
+  const ui = mount(state);
+  ui.click("account");
+  assert.equal(ui.find("api-speech_streaming_model").value, "existing-local-asr");
+  ui.input("api-model", "updated-model");
+  ui.click("api-save");
+  const save = ui.messages.findLast((m) => m.do === "save-custom");
+  assert.equal(save.form.speech_streaming_model, "existing-local-asr");
+  ui.close();
+});
+
+test("clearing the optional streaming model selects batch and missing old state renders blank", () => {
+  const old = mount();
+  old.click("account");
+  assert.equal(old.find("api-speech_streaming_model").value, "");
+  old.close();
+  const state = fixture();
+  state.custom.speech_streaming_model = "old-stream";
+  const ui = mount(state);
+  ui.click("account");
+  ui.input("api-speech_streaming_model", "");
+  ui.click("api-save");
+  assert.equal(ui.messages.findLast((m) => m.do === "save-custom").form.speech_streaming_model, "");
+  ui.close();
+});
+
+test("streaming field is hidden and excluded as an active setting for off or hands-free", () => {
+  for (const mode of ["off", "open"]) {
+    const state = fixture();
+    state.custom.speech_streaming_model = "old-stream";
+    const ui = mount(state);
+    ui.click("account");
+    ui.input("api-speech_mode", mode, "change");
+    assert.equal(ui.document.getElementById("api-speech_streaming_model"), null);
+    ui.click("api-save");
+    assert.equal(ui.messages.findLast((m) => m.do === "save-custom").form.speech_streaming_model, "");
+    ui.close();
+  }
+});

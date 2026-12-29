@@ -529,7 +529,13 @@ impl Config {
             languages: l.languages.unwrap_or_default(),
             keywords: l.keywords.unwrap_or_default(),
             usd_per_hour: l.usd_per_hour.unwrap_or(usd),
-            streaming_model: l.streaming_model.unwrap_or(streaming.into()).trim().into(),
+            // The custom provider's hands-free toggle must not activate a stored realtime model.
+            // Keep the underlying setting for a later return to push-to-talk.
+            streaming_model: if self.handsfree() && Api::named(&self.provider.name).is_none() {
+                String::new()
+            } else {
+                l.streaming_model.unwrap_or(streaming.into()).trim().into()
+            },
             streaming_delay: l.streaming_delay.unwrap_or("low".into()),
             streaming_usd_per_hour: l.streaming_usd_per_hour.unwrap_or(1.02),
         })

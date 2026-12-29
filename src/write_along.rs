@@ -145,7 +145,7 @@ impl Worker {
     }
 
     async fn connect(&self) -> Result<Socket> {
-        let mut req = at(&self.to.url, "realtime?intent=transcription").replacen("http", "ws", 1).into_client_request()?;
+        let mut req = realtime_url(&self.to.url)?.into_client_request()?;
         req.headers_mut().insert("Authorization", self.key.bearer());
         let (mut ws, _) = tokio::time::timeout(CONNECT, crate::proxy::connect(req)).await.context("连接超时")?.context("连接失败")?;
         ws.send(Message::text(self.session().to_string())).await?;
@@ -226,6 +226,17 @@ impl Worker {
             }
         }
     }
+}
+
+/// Keep the gateway's path and query separate: passing `?intent=...` as a path
+/// causes `Url::set_path` to percent-encode the question mark and returns HTTP 404.
+fn realtime_url(base: &str) -> Result<String> {
+    let mut url = reqwest::Url::parse(&at(base, "realtime"))?;
+    let mut query: Vec<(String, String)> = url.query_pairs().filter(|(k, _)| k != "intent").map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
+    query.push(("intent".into(), "transcription".into()));
+    url.set_query(None);
+    url.query_pairs_mut().extend_pairs(query);
+    Ok(url.to_string().replacen("http", "ws", 1))
 }
 
 /// The next thing it says.
@@ -377,6 +388,12 @@ mod tests {
         assert!((RATE as usize / 2..RATE as usize).contains(&n), "{n}");
     }
 
+    #[test]
+    fn realtime_url_preserves_gateway_prefix_and_sends_intent_as_a_query() {
+        assert_eq!(realtime_url("http://127.0.0.1:18769/v1").unwrap(), "ws://127.0.0.1:18769/v1/realtime?intent=transcription");
+        assert_eq!(realtime_url("https://example.test/gateway/v1/realtime?api-version=2026-01-01&intent=old").unwrap(), "wss://example.test/gateway/v1/realtime?api-version=2026-01-01&intent=transcription");
+    }
+
     /// The real Python loopback bridge is exercised in CI, using a synthetic recognizer and PCM.
     /// A fast unit-test run doesn't require Python; the integration job sets the environment flag.
     #[tokio::test]
@@ -401,15 +418,19 @@ mod tests {
         let (preview_tx, mut preview_rx) = mpsc::unbounded_channel();
         let done = d.along.write(rx, move |p| { let _ = preview_tx.send(p); });
         let input = async {
-            tx.send(speech(0.5)).unwrap();
-            assert_eq!(tokio::time::timeout(Duration::from_secs(8), preview_rx.recv()).await.unwrap().unwrap(), "open a");
-            tx.send(speech(0.5)).unwrap();
-            assert_eq!(tokio::time::timeout(Duration::from_secs(8), preview_rx.recv()).await.unwrap().unwrap(), "open app");
+            tx.send(speech(0.5)).context("first test audio rejected")?;
+            let first = tokio::time::timeout(Duration::from_secs(8), preview_rx.recv()).await.context("first preview timeout")?.context("transcription ended before first preview")?;
+            assert_eq!(first, "open a");
+            tx.send(speech(0.5)).context("second test audio rejected")?;
+            let second = tokio::time::timeout(Duration::from_secs(8), preview_rx.recv()).await.context("second preview timeout")?.context("transcription ended before second preview")?;
+            assert_eq!(second, "open app");
             // No final result is possible until the real client commits the audio stream.
             drop(tx);
+            anyhow::Ok(())
         };
-        let (said, ()) = tokio::time::timeout(Duration::from_secs(25), async { tokio::join!(done, input) }).await.expect("bounded local bridge test");
-        let said = said.unwrap();
+        let (said, input) = tokio::time::timeout(Duration::from_secs(25), async { tokio::join!(done, input) }).await.expect("bounded local bridge test");
+        let said = said.expect("native client failed against the actual local Python bridge");
+        input.unwrap();
         assert_eq!(said.text, "open the app");
         assert_eq!(said.before.as_deref(), Some("open app"));
     }

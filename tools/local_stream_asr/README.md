@@ -22,7 +22,9 @@ python -m pip install aiohttp numpy sherpa-onnx
 python tools/local_stream_asr/bridge.py --tokens <tokens.txt> --encoder <encoder.onnx> --decoder <decoder.onnx> --joiner <joiner.onnx>
 ```
 
-Then configure SayHand:
+Then configure SayHand via **Custom API → Speech transcription → Hold the shortcut to talk**. Set the transcription URL to the local bridge, enter its batch transcription model and its optional streaming model (both `local-streaming-asr` with this bridge), and supply the separate local-only key. A blank streaming model selects batch transcription; off/hands-free do not select the streaming field. The model-list check does not exercise the realtime WebSocket.
+
+Equivalent manual settings:
 
 ```toml
 [transcribe.openai]

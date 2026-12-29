@@ -4,7 +4,7 @@ This branch combines the four feature branches. It does not replace the original
 
 - UI: the existing owned text field and its IME composition provide a local draft; only explicit submission enters the task. This is not a WeChat voice API and cannot extract text from other apps.
 - F8: hold the key to speak. Realtime transcription or pause-based transcription delivers revisable text to the local status bar. Release to submit the final transcript, or use the existing stop button/double Escape to cancel. No F8 draft triggers a model query or a new operation. This intentionally disables the upstream speculative-action path for F8 in this preview. Existing already-running tasks are separate; stop them first if needed.
-- Models: custom provider settings accept URL, protocol, model, reasoning effort and tier. Custom provider credentials are distinct by name and destination. Native DPAPI is used; never paste credentials into chat or put them in the repository. Not every gateway implements every parameter.
+- Models: custom provider settings accept URL, protocol, model, reasoning effort and tier. The optional streaming transcription model appears only in hold-to-talk mode; leave it blank for an existing batch Whisper service. Custom provider credentials are distinct by name and destination. Native DPAPI is used; never paste credentials into chat or put them in the repository. Not every gateway implements every parameter.
 - Diagnostics: `usage.service_tier_evidence` distinguishes `configured` from `reported`; null means no evidence was returned. Fast selected in settings is not proof of actual Fast service.
 
 ## Try without touching the old installation

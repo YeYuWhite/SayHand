@@ -30,13 +30,15 @@ pub struct CustomAccount {
     pub tier: String,
     pub speech_mode: String,
     pub speech_model: String,
+    /// None means an older client omitted the field; Some("") explicitly selects batch transcription.
+    pub speech_streaming_model: Option<String>,
     pub speech_url: String,
     pub speech_key: String,
 }
 
 impl Default for CustomAccount {
     fn default() -> Self {
-        Self { name: CUSTOM.into(), endpoint: Some(Endpoint::ChatCompletions), url: String::new(), model: String::new(), key: String::new(), key_header: String::new(), max_output_tokens: Some(8192), effort: String::new(), tier: String::new(), speech_mode: "off".into(), speech_model: String::new(), speech_url: String::new(), speech_key: String::new() }
+        Self { name: CUSTOM.into(), endpoint: Some(Endpoint::ChatCompletions), url: String::new(), model: String::new(), key: String::new(), key_header: String::new(), max_output_tokens: Some(8192), effort: String::new(), tier: String::new(), speech_mode: "off".into(), speech_model: String::new(), speech_streaming_model: None, speech_url: String::new(), speech_key: String::new() }
     }
 }
 
@@ -267,12 +269,14 @@ impl Accounts {
         let speech = own.as_ref().filter(|p| !p.transcribe.is_empty()).and_then(|p| {
             let mut cfg = cfg.clone();
             cfg.provider = p.clone();
+            // The form edits stored settings, not the mode-gated runtime transcription model.
+            cfg.provider.live.clear();
             cfg.transcriber().ok()
         });
         let custom_state = match &own {
             Some(p) => json!({"name": p.name, "endpoint": p.endpoint.name(), "url": p.url, "model": p.model, "effort": p.effort, "tier": p.tier, "speech_mode": if p.live == TRANSCRIBE { "open" } else if p.transcribe.is_empty() { "off" } else { "key" }, "key_present": custom_has_key && p.key_env == crate::config::custom_key_env(&p.name, &p.url), "key_header": p.key_header.as_deref().unwrap_or(""), "max_output_tokens": p.max_output_tokens,
-                "speech_model": speech.as_ref().map_or("", |t| t.model.as_str()), "speech_url": speech.as_ref().map_or("", |t| t.url.as_str()), "speech_key_present": speech.as_ref().is_some_and(|t| cfg.key(&t.key_env).is_ok())}),
-            None => json!({"name": CUSTOM, "endpoint": "chat_completions", "url": "", "model": "", "effort": "", "tier": "", "speech_mode": "off", "key_present": false, "key_header": "", "max_output_tokens": 8192, "speech_model": "", "speech_url": "", "speech_key_present": false}),
+                "speech_model": speech.as_ref().map_or("", |t| t.model.as_str()), "speech_streaming_model": speech.as_ref().map_or("", |t| t.streaming_model.as_str()), "speech_url": speech.as_ref().map_or("", |t| t.url.as_str()), "speech_key_present": speech.as_ref().is_some_and(|t| cfg.key(&t.key_env).is_ok())}),
+            None => json!({"name": CUSTOM, "endpoint": "chat_completions", "url": "", "model": "", "effort": "", "tier": "", "speech_mode": "off", "key_present": false, "key_header": "", "max_output_tokens": 8192, "speech_model": "", "speech_streaming_model": "", "speech_url": "", "speech_key_present": false}),
         };
         let gives = |id: &str, name: &str, value: &str, options: [[&str; 2]; 2]| json!({"id": id, "name": name, "value": value, "options": options});
         // what comes of it with the accounts there are
@@ -531,15 +535,26 @@ impl Accounts {
                 url
             } else { form.speech_url.trim() };
             endpoint::validate_url(speech_url)?;
+            // Only a held shortcut uses the realtime stream. A missing field from an older UI
+            // keeps the existing model for the same speech endpoint; an explicit empty field
+            // selects batch. Never inherit a streaming model across an endpoint change.
+            let previous_speech = old.as_ref().and_then(|p| {
+                let mut cfg = cfg.clone();
+                cfg.provider = p.clone();
+                cfg.provider.live.clear();
+                cfg.transcriber().ok()
+            }).filter(|t| t.url.trim_end_matches('/') == speech_url.trim_end_matches('/'));
+            let streaming_model = if form.speech_mode == "key" {
+                form.speech_streaming_model.as_deref().map(str::trim).unwrap_or_else(||
+                    previous_speech.as_ref().map_or("", |t| t.streaming_model.as_str()))
+            } else { "" };
             let speech_key_env = if !form.speech_key.trim().is_empty() {
                 Key::from(&speech_env, &form.speech_key).map_err(|_| t(BAD_KEY.0, BAD_KEY.1).to_string())?;
                 speech_env.as_str()
             } else if speech_url.trim_end_matches('/') == url.trim_end_matches('/') { key_env }
             else {
-                let previous = old.as_ref().and_then(|p| {
-                    let mut cfg = cfg.clone(); cfg.provider = p.clone(); cfg.transcriber().ok()
-                }).filter(|t| t.url.trim_end_matches('/') == speech_url.trim_end_matches('/'));
-                if !previous.as_ref().is_some_and(|t| safe.get(&t.key_env).is_some_and(|k| !k.is_empty()) || cfg.key(&t.key_env).is_ok()) {
+                let previous = previous_speech.as_ref();
+                if !previous.is_some_and(|t| safe.get(&t.key_env).is_some_and(|k| !k.is_empty()) || cfg.key(&t.key_env).is_ok()) {
                     return Err(t("请填写独立语音服务的 API Key", "Enter the separate speech service's API key").into());
                 }
                 // Keep the existing credential name, including a local adapter's DPAPI key.
@@ -550,7 +565,7 @@ impl Accounts {
             lines.extend([
                 ("transcribe.openai".into(), "url", text(speech_url)),
                 ("transcribe.openai".into(), "model", text(form.speech_model.trim())),
-                ("transcribe.openai".into(), "streaming_model", text("")),
+                ("transcribe.openai".into(), "streaming_model", text(streaming_model)),
             ]);
             if !speech_key_env.is_empty() {
                 lines.push(("transcribe.openai".into(), "key_env", text(speech_key_env)));
@@ -872,6 +887,100 @@ mod tests {
         }
         let unique: std::collections::BTreeSet<_> = slots.iter().map(|(_, key, _)| key).collect();
         assert_eq!(unique.len(), slots.len());
+    }
+
+    #[test]
+    fn push_to_talk_streaming_model_roundtrips_and_legacy_edits_keep_it() {
+        let fixture = CustomFixture::new("streaming-settings");
+        let mut form = CustomFixture::form();
+        form.speech_mode = "key".into();
+        form.speech_model = "local-batch".into();
+        form.speech_streaming_model = Some("  local-streaming-asr  ".into());
+        form.speech_url = "http://127.0.0.1:18769/v1".into();
+        form.speech_key = "synthetic-asr-key".into();
+        fixture.accounts.save_custom_in(form, &fixture.safe).unwrap();
+        let cfg = Config::load(&fixture.accounts.0.settings(), None, None).unwrap();
+        assert!(cfg.whole() && !cfg.typing_only() && !cfg.handsfree());
+        let speech = cfg.transcriber().unwrap();
+        assert_eq!(speech.streaming_model, "local-streaming-asr");
+        assert_eq!(speech.model, "local-batch");
+        assert_eq!(fixture.safe.get(&speech.key_env).as_deref(), Some("synthetic-asr-key"));
+
+        // Older forms omit the optional field; editing unrelated settings must not clear it.
+        let mut legacy: CustomAccount = serde_json::from_value(json!({
+            "name":"fixture", "url":"https://example.test/v1", "model":"edited-vision",
+            "speech_mode":"key", "speech_model":"local-batch",
+            "speech_url":"http://127.0.0.1:18769/v1"
+        })).unwrap();
+        assert!(legacy.speech_streaming_model.is_none());
+        fixture.accounts.save_custom_in(legacy, &fixture.safe).unwrap();
+        assert_eq!(fixture.accounts.config().transcriber().unwrap().streaming_model, "local-streaming-asr");
+
+        // Explicitly blank selects batch. No ASR service connection is made by saving.
+        legacy = CustomFixture::form();
+        legacy.key.clear();
+        legacy.speech_mode = "key".into();
+        legacy.speech_model = "local-batch".into();
+        legacy.speech_streaming_model = Some("".into());
+        legacy.speech_url = "http://127.0.0.1:18769/v1".into();
+        fixture.accounts.save_custom_in(legacy, &fixture.safe).unwrap();
+        assert!(fixture.accounts.config().transcriber().unwrap().streaming_model.is_empty());
+    }
+
+    #[test]
+    fn streaming_settings_never_enable_streaming_in_off_or_handsfree_modes() {
+        let fixture = CustomFixture::new("streaming-mode-gating");
+        let speech_form = |mode: &str| {
+            let mut form = CustomFixture::form();
+            form.speech_mode = mode.into();
+            form.speech_model = "batch-model".into();
+            form.speech_streaming_model = Some("streaming-model".into());
+            form.speech_url = "http://127.0.0.1:18769/v1".into();
+            form.speech_key = "synthetic-asr-key".into();
+            form
+        };
+        fixture.accounts.save_custom_in(speech_form("key"), &fixture.safe).unwrap();
+        assert_eq!(fixture.accounts.config().transcriber().unwrap().streaming_model, "streaming-model");
+        // The separate quick mode toggle also must not start realtime ASR.
+        let cfg = fixture.accounts.config();
+        fixture.accounts.write(talk(true, &cfg)).unwrap();
+        let cfg = fixture.accounts.config();
+        assert!(cfg.handsfree());
+        assert!(cfg.transcriber().unwrap().streaming_model.is_empty());
+        fixture.accounts.write(talk(false, &cfg)).unwrap();
+        assert_eq!(fixture.accounts.config().transcriber().unwrap().streaming_model, "streaming-model");
+        fixture.accounts.save_custom_in(speech_form("off"), &fixture.safe).unwrap();
+        assert!(fixture.accounts.config().typing_only());
+        assert!(fixture.accounts.config().transcriber().is_err());
+        fixture.accounts.save_custom_in(speech_form("open"), &fixture.safe).unwrap();
+        assert!(fixture.accounts.config().handsfree());
+        assert!(fixture.accounts.config().transcriber().unwrap().streaming_model.is_empty());
+    }
+
+    #[test]
+    fn missing_streaming_field_defaults_new_profiles_to_batch_and_cannot_inherit_across_urls() {
+        let fixture = CustomFixture::new("streaming-default-compat");
+        let mut form = CustomFixture::form();
+        form.speech_mode = "key".into();
+        form.speech_model = "batch".into();
+        form.speech_url = "http://127.0.0.1:18769/v1".into();
+        form.speech_key = "synthetic-speech-key".into();
+        fixture.accounts.save_custom_in(form, &fixture.safe).unwrap();
+        assert!(fixture.accounts.config().transcriber().unwrap().streaming_model.is_empty());
+        let mut form = CustomFixture::form();
+        form.speech_mode = "key".into();
+        form.speech_model = "batch".into();
+        form.speech_streaming_model = Some("old-stream".into());
+        form.speech_url = "http://127.0.0.1:18769/v1".into();
+        form.speech_key = "synthetic-speech-key".into();
+        fixture.accounts.save_custom_in(form, &fixture.safe).unwrap();
+        let mut form = CustomFixture::form();
+        form.speech_mode = "key".into();
+        form.speech_model = "new-batch".into();
+        form.speech_url = "http://127.0.0.1:18770/v1".into();
+        form.speech_key = "synthetic-new-speech-key".into();
+        fixture.accounts.save_custom_in(form, &fixture.safe).unwrap();
+        assert!(fixture.accounts.config().transcriber().unwrap().streaming_model.is_empty());
     }
 
     #[test]

@@ -28,7 +28,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 45
     env:
-      CARGO_BUILD_JOBS: '2'
+      CARGO_BUILD_JOBS: '3'
       RUST_TEST_THREADS: '2'
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
@@ -46,19 +46,42 @@ jobs:
           cargo --version
           cmake --version
           python -m pip install aiohttp==3.12.15
+      - name: Cache build dependencies (public CI only)
+        id: rust-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            C:\cargo-preview\registry
+            target/debug/.fingerprint
+            target/debug/build
+            target/debug/deps
+            target/.rustc_info.json
+          key: windows-msvc-preview-v1-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          restore-keys: windows-msvc-preview-v1-${{ hashFiles('Cargo.lock') }}-
       - name: Compile native tests
-        run: cargo test --locked --no-run -j 2
+        run: cargo test --locked --no-run -j 3
+      - name: Save reusable dependency builds after compilation
+        if: success() && steps.rust-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            C:\cargo-preview\registry
+            target/debug/.fingerprint
+            target/debug/build
+            target/debug/deps
+            target/.rustc_info.json
+          key: windows-msvc-preview-v1-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
       - name: Native safe preview and provider tests
         shell: pwsh
         run: |
           $env:SAYHAND_TEST_PYTHON_BRIDGE = '1'
-          $filters = @('type_box::', 'draft_preview::', 'speech_preview_', 'local_python_bridge_snapshots_then_final', 'write_along::tests::', 'accounts::tests::', 'endpoint::tests::', 'service_tier_evidence_never_substitutes_configured_value')
+          $filters = @('type_box::', 'draft_preview::', 'draft_status_row_does_not_cover_native_edit', 'speech_preview_', 'write_along::tests::', 'accounts::tests::', 'endpoint::tests::', 'service_tier_evidence_never_substitutes_configured_value')
           foreach ($filter in $filters) {
-            cargo test --locked -j 2 $filter -- --test-threads=2
+            cargo test --locked -j 3 $filter -- --test-threads=2
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
       - name: Build dry-run GUI and CLI
-        run: cargo build --locked -j 2
+        run: cargo build --locked -j 3
       - name: Package portable preview (no settings or credentials)
         shell: pwsh
         run: |

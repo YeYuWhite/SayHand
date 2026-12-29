@@ -197,7 +197,7 @@ Object.assign(WORDS.zh, {
   testSpeech: "测试转写服务", testOk: "接口可达，模型已列出；尚未验证实际生成", modelUnlisted: "接口可达，当前模型未在列表中；尚未验证实际生成",
   testInfo: "测试只读取模型列表，不发送截图或发起付费推理。保存设置不会自动验证生成结果。",
   speechSection: "语音转写服务", speechMode: "语音方式", speechOff: "关闭语音，仅打字", speechKey: "按住快捷键说话", speechOpen: "免按键，停顿后执行",
-  speechAddress: "转写 API 地址", speechModel: "转写模型名称", speechSecret: "转写 API Key", speechKeyHint: "与模型同一服务时可留空复用；独立服务需要自己的 Key。",
+  speechAddress: "转写 API 地址", speechModel: "转写模型名称", speechStreamingModel: "流式转写模型（可选）", speechStreamingHint: "仅按住快捷键模式使用。服务必须支持实时转写 WebSocket；留空使用普通批量转写。", speechSecret: "转写 API Key", speechKeyHint: "与模型同一服务时可留空复用；独立服务需要自己的 Key。",
   speechHelp: "可接本机 SenseVoice 等兼容转写服务。原始声音发给这里，识别文字交给所选模型。",
   handsfreeInfo: "免按键会持续使用麦克风，把识别到的话当作指令。点击状态岛“停止”或连按两次 Esc 可暂停聆听。",
   open: "免按键", showStatus: "显示状态岛", statusRunning: "程序已启动", statusPaused: "已暂停", statusHidden: "状态岛已隐藏",
@@ -214,7 +214,7 @@ Object.assign(WORDS.en, {
   testSpeech: "Check speech service", testOk: "Endpoint reachable and model listed; inference has not been tested", modelUnlisted: "Endpoint reachable; model not listed and inference not tested",
   testInfo: "Checks only read the model list. No screenshots or paid inference are submitted. Saving does not verify generation.",
   speechSection: "Speech transcription", speechMode: "Speech mode", speechOff: "Off; typing only", speechKey: "Hold the shortcut to talk", speechOpen: "Hands-free; act after a pause",
-  speechAddress: "Transcription API URL", speechModel: "Transcription model", speechSecret: "Speech API key", speechKeyHint: "Leave blank to reuse a key for the same service; separate services need their own key.",
+  speechAddress: "Transcription API URL", speechModel: "Transcription model", speechStreamingModel: "Streaming transcription model (optional)", speechStreamingHint: "Used only while holding the shortcut. Requires a realtime transcription WebSocket; leave blank for batch transcription.", speechSecret: "Speech API key", speechKeyHint: "Leave blank to reuse a key for the same service; separate services need their own key.",
   speechHelp: "Use an OpenAI-compatible transcription service, including local SenseVoice. Audio goes here; recognized text goes to the selected model.",
   handsfreeInfo: "Hands-free keeps the microphone open and treats recognized speech as instructions. Click Stop on the status island or press Esc twice to pause listening.",
   open: "Hands-free", showStatus: "Show status island", statusRunning: "App running", statusPaused: "Paused", statusHidden: "Status island hidden",
@@ -495,12 +495,12 @@ const PAGES = {
   ],
 };
 
-const API_DEFAULT = { name: "thirdparty", endpoint: "chat_completions", url: "", model: "", effort: "", tier: "", key: "", key_header: "", max_output_tokens: 8192, speech_mode: "off", speech_model: "", speech_url: "", speech_key: "", key_present: false, speech_key_present: false };
+const API_DEFAULT = { name: "thirdparty", endpoint: "chat_completions", url: "", model: "", effort: "", tier: "", key: "", key_header: "", max_output_tokens: 8192, speech_mode: "off", speech_model: "", speech_streaming_model: "", speech_url: "", speech_key: "", key_present: false, speech_key_present: false };
 const apiDraft = () => view.api || (view.api = { ...API_DEFAULT, ...state.custom, key: "", speech_key: "" });
 function apiPayload() {
   const form = apiDraft();
-  return Object.fromEntries(["name", "endpoint", "url", "model", "effort", "tier", "key", "key_header", "max_output_tokens", "speech_mode", "speech_model", "speech_url", "speech_key"].map((key) =>
-    [key, key === "max_output_tokens" ? Number(form[key]) || null : key === "endpoint" && !form[key] ? null : form[key]]));
+  return Object.fromEntries(["name", "endpoint", "url", "model", "effort", "tier", "key", "key_header", "max_output_tokens", "speech_mode", "speech_model", "speech_streaming_model", "speech_url", "speech_key"].map((key) =>
+    [key, key === "max_output_tokens" ? Number(form[key]) || null : key === "endpoint" && !form[key] ? null : key === "speech_streaming_model" && form.speech_mode !== "key" ? "" : form[key]]));
 }
 function customPage() {
   const form = apiDraft(), disabled = view.busy || !!view.apiBusy;
@@ -550,6 +550,10 @@ function customPage() {
     form.speech_mode !== "off" && [
       field("speech_url", "speechAddress", { type: "url", placeholder: "http://127.0.0.1:PORT/v1" }),
       field("speech_model", "speechModel", { placeholder: "sensevoice-int8-zh-en" }),
+      form.speech_mode === "key" && [
+        field("speech_streaming_model", "speechStreamingModel", { placeholder: "local-streaming-asr" }),
+        el("p", { class: "api-hint" }, w("speechStreamingHint")),
+      ],
       field("speech_key", "speechSecret", { type: "password", placeholder: form.speech_key_present ? w("keyKept") : w("apiKey") }),
       el("p", { class: "api-hint" }, w("speechKeyHint")),
       go(w(view.apiBusy === "speech" ? "testing" : "testSpeech"), () => test(true), { class: "go plain", id: "speech-test", disabled: disabled || !ready() }),
