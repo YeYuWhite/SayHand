@@ -2,7 +2,8 @@
 use crate::app::App;
 use crate::ui::t;
 use anyhow::{Context, Result};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN, MOD_NOREPEAT};
 use std::sync::Arc;
 use windows::Win32::Foundation::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -26,6 +27,8 @@ const SETTINGS: usize = 1;
 const PAUSE: usize = 2;
 const QUIT: usize = 3;
 const HIDE: usize = 4;
+const DRAFT: usize = 5;
+const DRAFT_HOTKEY: i32 = 0x5348;
 
 /// Numbers of the icons in the program file, see build.rs.
 pub const COLORED: u16 = 1;
@@ -38,7 +41,69 @@ struct Tray {
 }
 
 thread_local! {
+    static DRAFT_REGISTERED: Cell<Option<Shortcut>> = const { Cell::new(None) };
+    static DRAFT_WARNED: Cell<bool> = const { Cell::new(false) };
     static TRAY: RefCell<Option<Tray>> = const { RefCell::new(None) };
+}
+
+// This is an OS-registered chord only, not a keyboard observer. Limit the
+// configurable main key to Space or a function key; F12 is reserved by Windows.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Shortcut { mods: u8, key: u16 }
+
+fn draft_shortcut(hotkeys: &crate::config::Hotkeys) -> Option<Shortcut> {
+    use crate::keys::{Combo, Hold, to_hold, modifier};
+    let c = Combo::parse(&hotkeys.draft).ok()?;
+    let key = c.main()?;
+    if c.mods == 0 || !matches!(key, 0x20 | 0x70..=0x7A | 0x7C..=0x87) { return None; }
+    // Even a shared main key with different modifiers can trigger the existing
+    // hook's missing-modifier handler. Avoid the conflict altogether.
+    for name in [&hotkeys.toggle, &hotkeys.confirm] {
+        if Combo::parse(name).ok()?.main() == Some(key) { return None; }
+    }
+    match to_hold(&hotkeys.talk)? {
+        Hold::Key(k) if k == key || modifier(k) & c.mods != 0 => return None,
+        Hold::Mods(m) if m & c.mods == m => return None,
+        _ => {}
+    }
+    Some(Shortcut { mods: c.mods, key })
+}
+
+fn configured_shortcut(app: &App) -> std::result::Result<Option<Shortcut>, ()> {
+    if !app.running() || app.guiding() { return Ok(None); }
+    let cfg = crate::config::Config::load(&app.accounts().0.settings(), None, None).map_err(|_| ())?;
+    if cfg.hotkeys.draft.trim().is_empty() { return Ok(None); }
+    draft_shortcut(&cfg.hotkeys).map(Some).ok_or(())
+}
+
+fn draft_warning(app: &App) {
+    if !DRAFT_WARNED.replace(true) {
+        app.ball.told(crate::ui::Front::Note(t("草稿快捷键不可用，可改 [hotkeys] draft 或用托盘菜单", "Draft shortcut unavailable; change [hotkeys] draft or use tray menu").into()));
+    }
+}
+
+fn refresh_draft_shortcut(h: HWND, app: &App) {
+    let configured = configured_shortcut(app);
+    if configured.is_err() { draft_warning(app); }
+    let desired = configured.ok().flatten();
+    let old = DRAFT_REGISTERED.get();
+    if old == desired { return; }
+    if old.is_some() {
+        let _ = unsafe { UnregisterHotKey(Some(h), DRAFT_HOTKEY) };
+        DRAFT_REGISTERED.set(None);
+    }
+    if let Some(s) = desired {
+        let mut flags = MOD_NOREPEAT;
+        for (bit, flag) in [(1, MOD_CONTROL), (2, MOD_ALT), (4, MOD_SHIFT), (8, MOD_WIN)] {
+            if s.mods & bit != 0 { flags |= flag; }
+        }
+        // OS refuses chords already owned by another application. Never
+        // override the other registration; the tray menu remains available.
+        if unsafe { RegisterHotKey(Some(h), DRAFT_HOTKEY, flags, u32::from(s.key)) }.is_ok() {
+            DRAFT_REGISTERED.set(Some(s));
+            DRAFT_WARNED.set(false);
+        } else { draft_warning(app); }
+    }
 }
 
 /// The icon of the program, so many pixels wide.
@@ -112,6 +177,7 @@ fn entries(app: &App, ball: bool) -> Vec<(usize, &'static str, bool)> {
         return all;
     }
     let running = app.running();
+    all.push((DRAFT, t("语音输入法草稿", "Voice IME draft"), running));
     all.push((PAUSE, if running && app.paused() { t("继续", "Resume") } else { t("暂停", "Pause") }, running));
     all.push((HIDE, hide, hidden || !app.busy()));
     all.push((QUIT, t("退出", "Quit"), true));
@@ -146,6 +212,7 @@ fn menu(h: HWND, app: &App, at: (i32, i32), ball: bool) -> usize {
 fn picked(app: &Arc<App>, what: usize) {
     match what {
         SETTINGS => app.settings(""),
+        DRAFT => app.open_draft(),
         PAUSE => app.pause(!app.paused()),
         HIDE if app.hidden() => app.hide(false),
         // it may have begun to work while the menu was open
@@ -175,7 +242,10 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             app.hide(false);
             app.settings("");
         }
-        LOOK => put(h, NIM_MODIFY, app.paused()),
+        WM_HOTKEY if w.0 == DRAFT_HOTKEY as usize => {
+            if DRAFT_REGISTERED.get().is_some() && DRAFT_REGISTERED.get() == configured_shortcut(&app).ok().flatten() { app.open_draft(); }
+        }
+        LOOK => { put(h, NIM_MODIFY, app.paused()); refresh_draft_shortcut(h, &app); }
         LEAVE => unsafe { PostQuitMessage(0) },
         // Windows shuts down and waits a few seconds for us
         WM_ENDSESSION if w.0 != 0 => app.quit(),
@@ -195,14 +265,36 @@ pub fn serve(app: Arc<App>) -> Result<()> {
         TRAY.set(Some(Tray { app: app.clone(), reborn: RegisterWindowMessageW(w!("TaskbarCreated")) }));
         put(h, NIM_ADD, app.paused());
         app.tray_is(h.0 as isize);
+        refresh_draft_shortcut(h, &app);
         let mut m = MSG::default();
         while GetMessageW(&mut m, None, 0, 0).as_bool() {
             DispatchMessageW(&m);
         }
+        if DRAFT_REGISTERED.take().is_some() { let _ = UnregisterHotKey(Some(h), DRAFT_HOTKEY); }
         app.tray_is(0);
         put(h, NIM_DELETE, false);
         let _ = DestroyWindow(h);
         TRAY.set(None);
     }
     Ok(())
+}
+
+
+#[cfg(test)]
+mod draft_hotkey_tests {
+    use super::*;
+    #[test]
+    fn register_only_valid_nonconflicting_chords() {
+        let mut k = crate::config::Hotkeys::default();
+        assert_eq!(draft_shortcut(&k), Some(Shortcut { mods: 3, key: 0x20 }));
+        for invalid in ["", "space", "ctrl+f12", "ctrl+alt+f9", "ctrl+alt+f8", "ctrl+alt+banana"] {
+            k.draft = invalid.into();
+            assert!(draft_shortcut(&k).is_none(), "{invalid}");
+        }
+        k.draft = "ctrl+alt+space".into();
+        k.talk = "ctrl+alt".into();
+        assert!(draft_shortcut(&k).is_none());
+        k.draft = "shift+win+f10".into();
+        assert_eq!(draft_shortcut(&k), Some(Shortcut { mods: 12, key: 0x79 }));
+    }
 }

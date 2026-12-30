@@ -9,7 +9,7 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
-use windows::Win32::UI::Controls::{EM_GETFIRSTVISIBLELINE, EM_GETLINECOUNT, EM_LINESCROLL, EM_SETRECTNP};
+use windows::Win32::UI::Controls::{EM_GETFIRSTVISIBLELINE, EM_GETLINECOUNT, EM_LINESCROLL, EM_SETRECTNP, EM_REPLACESEL};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::w;
@@ -28,8 +28,16 @@ pub fn is_open() -> bool {
 /// The window of the one that is open, and whether the menu of the ball has the focus at the moment.
 static WINDOW: AtomicIsize = AtomicIsize::new(0);
 static MENU: AtomicBool = AtomicBool::new(false);
+static PERSISTENT: AtomicIsize = AtomicIsize::new(0);
+
+pub fn persistent_open() -> bool { PERSISTENT.load(Ordering::Acquire) != 0 }
+pub fn is_focused() -> bool {
+    let h = WINDOW.load(Ordering::Relaxed);
+    h != 0 && unsafe { GetForegroundWindow().0 as isize == h }
+}
 /// To that window: the user is back from the menu, or (0) has turned to something else there.
 const BACK: u32 = WM_APP + 1;
+const DEDICATE: u32 = WM_APP + 2;
 
 /// The menu of the ball opens. It takes the focus, but what the user has typed so far stays where it is.
 pub fn menu_opens() {
@@ -107,6 +115,7 @@ struct Inner {
     sizes: Sizes,
     on: Rc<dyn Fn(Said)>,
     drafts: Option<Rc<dyn Fn(DraftEvent)>>,
+    persistent: Cell<bool>,
     draft: RefCell<DraftState>,
 }
 
@@ -174,17 +183,31 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 let _ = SetLayeredWindowAttributes(h, COLORREF(0), 255, LWA_ALPHA);
                 LRESULT(0)
             }
+            WM_ACTIVATE if inner().is_some_and(|i| i.persistent.get()) => {
+                if let Some(i) = inner() { i.observe(|_| Some(DraftEvent::Focus(w.0 as u32 & 0xFFFF != WA_INACTIVE))); }
+                LRESULT(0)
+            }
             WM_ACTIVATE if w.0 as u32 & 0xFFFF == WA_INACTIVE && MENU.load(Ordering::Relaxed) => LRESULT(0),
+            DEDICATE => {
+                if let Some(i) = inner() {
+                    i.persistent.set(true);
+                    PERSISTENT.store(h.0 as isize, Ordering::Release);
+                    if SetForegroundWindow(h).as_bool() || GetForegroundWindow() == h { let _ = SetFocus(Some(i.edit)); }
+                    i.observe(|_| Some(DraftEvent::Focus(GetForegroundWindow() == h)));
+                }
+                LRESULT(0)
+            }
             BACK => {
                 match inner() {
                     Some(i) if w.0 != 0 && (SetForegroundWindow(h).as_bool() || GetForegroundWindow() == h) => drop(SetFocus(Some(i.edit))),
+                    Some(i) if i.persistent.get() => {},
                     _ => PostQuitMessage(0),
                 }
                 LRESULT(0)
             }
             // the user has turned to something else
             WM_ACTIVATE if w.0 as u32 & 0xFFFF == WA_INACTIVE => {
-                PostQuitMessage(0);
+                if !inner().is_some_and(|i| i.persistent.get()) { PostQuitMessage(0); }
                 LRESULT(0)
             }
             _ => DefWindowProcW(h, m, w, l),
@@ -219,6 +242,11 @@ unsafe extern "system" fn edit_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
                 i.changed();
             }
             let _ = InvalidateRect(Some(h), None, true);
+        }
+        // Multiline EDIT may not send EN_CHANGE for WM_SETTEXT (an IME may rewrite the whole draft).
+        if matches!(m, WM_SETTEXT | EM_REPLACESEL) && let Some(i) = inner() {
+            fit(&i);
+            i.changed();
         }
         if m == WM_PAINT
             && !COMPOSES.get()
@@ -309,6 +337,11 @@ impl TypeBox {
         back(self.window, true);
     }
 
+    /// Promote an existing ordinary box in place, without losing its contents.
+    pub fn dedicate(&self) {
+        let _ = unsafe { PostMessageW(Some(HWND(self.window as *mut _)), DEDICATE, WPARAM(0), LPARAM(0)) };
+    }
+
     /// What is to be seen of it now: x0, y0, x1, y1 on the desktop.
     pub fn show(&self, area: [i32; 4]) {
         if self.at.replace(area) != area {
@@ -327,34 +360,53 @@ impl Drop for TypeBox {
 
 /// `at`: its top left corner on the desktop. `font`: in pixels. `hint` is there until something is typed.
 pub fn open(at: (i32, i32), sizes: Sizes, font: f32, hint: &str, on: impl Fn(Said) + Send + 'static) -> Result<(TypeBox, Room)> {
-    open_impl(at, sizes, font, hint, on, None)
+    open_impl(at, sizes, font, hint, on, None, false)
 }
 
 /// Opt-in local observer. Callback runs on the input-box UI thread; it must not block.
 /// This does not read candidate data, or type into another program.
 #[allow(dead_code)]
 pub fn open_observed(at: (i32, i32), sizes: Sizes, font: f32, hint: &str, on: impl Fn(Said) + Send + 'static, drafts: impl Fn(DraftEvent) + Send + 'static) -> Result<(TypeBox, Room)> {
-    open_impl(at, sizes, font, hint, on, Some(Box::new(drafts)))
+    open_impl(at, sizes, font, hint, on, Some(Box::new(drafts)), false)
 }
 
-fn open_impl(at: (i32, i32), sizes: Sizes, font: f32, hint: &str, on: impl Fn(Said) + Send + 'static, drafts: Option<Box<dyn Fn(DraftEvent) + Send>>) -> Result<(TypeBox, Room)> {
+pub fn open_draft(at: (i32, i32), sizes: Sizes, font: f32, hint: &str, on: impl Fn(Said) + Send + 'static, drafts: impl Fn(DraftEvent) + Send + 'static) -> Result<(TypeBox, Room)> {
+    open_impl(at, sizes, font, hint, on, Some(Box::new(drafts)), true)
+}
+
+fn open_impl(at: (i32, i32), sizes: Sizes, font: f32, hint: &str, on: impl Fn(Said) + Send + 'static, drafts: Option<Box<dyn Fn(DraftEvent) + Send>>, persistent: bool) -> Result<(TypeBox, Room)> {
     let (tx, rx) = std::sync::mpsc::channel();
     let hint = hint.encode_utf16().collect();
+    #[cfg(test)]
+    let test_desktop = TEST_DESKTOP.get();
     std::thread::spawn(move || {
+        #[cfg(test)]
+        if test_desktop != 0 {
+            use windows::Win32::System::StationsAndDesktops::{HDESK, SetThreadDesktop};
+            if unsafe { SetThreadDesktop(HDESK(test_desktop as *mut _)) }.is_err() {
+                let _ = tx.send(Err(anyhow::anyhow!("could not attach the isolated test desktop")));
+                return;
+            }
+        }
         let before = unsafe { GetForegroundWindow() };
         let on: Rc<dyn Fn(Said)> = Rc::new(on);
         let drafts = drafts.map(|f| -> Rc<dyn Fn(DraftEvent)> { Rc::new(f) });
-        let made = unsafe { make(at, sizes, font, hint, on.clone(), drafts) };
+        let made = unsafe { make(at, sizes, font, hint, on.clone(), drafts, persistent) };
         let ok = made.as_ref().map(|h| (TypeBox { thread: unsafe { GetCurrentThreadId() }, window: h.0 as isize, at: Cell::default() }, ROOM.get())).map_err(|e| anyhow::anyhow!("{e:#}"));
-        if made.is_ok() {
+        if let Ok(hwnd) = &made {
             OPEN.fetch_add(1, Ordering::Relaxed);
+            WINDOW.store(hwnd.0 as isize, Ordering::Relaxed);
+            if persistent { PERSISTENT.store(hwnd.0 as isize, Ordering::Release); }
         }
         let _ = tx.send(ok);
         let (Ok(hwnd), Some(i)) = (made, inner()) else { return };
-        WINDOW.store(hwnd.0 as isize, Ordering::Relaxed);
         let line = unsafe {
             // only now, when the ball does not wait for us any more: where Windows refuses the focus, it takes two seconds to say so
-            focus(hwnd, i.edit);
+            if persistent {
+                let _ = SetForegroundWindow(hwnd);
+                if GetForegroundWindow() == hwnd { let _ = SetFocus(Some(i.edit)); }
+                i.observe(|_| Some(DraftEvent::Focus(GetForegroundWindow() == hwnd)));
+            } else { focus(hwnd, i.edit); }
             serve(i.edit)
         };
         unsafe {
@@ -365,6 +417,7 @@ fn open_impl(at: (i32, i32), sizes: Sizes, font: f32, hint: &str, on: impl Fn(Sa
             INNER.set(None);
             // another one may be open by now
             let _ = WINDOW.compare_exchange(hwnd.0 as isize, 0, Ordering::Relaxed, Ordering::Relaxed);
+            let _ = PERSISTENT.compare_exchange(hwnd.0 as isize, 0, Ordering::AcqRel, Ordering::Acquire);
             let _ = DestroyWindow(hwnd);
             let _ = DeleteObject(i.letters.into());
             let _ = DeleteObject(BRUSH.take().into());
@@ -376,7 +429,7 @@ fn open_impl(at: (i32, i32), sizes: Sizes, font: f32, hint: &str, on: impl Fn(Sa
     rx.recv().context("输入框的线程退出")?
 }
 
-unsafe fn make((x, y): (i32, i32), sizes: Sizes, font: f32, hint: Vec<u16>, on: Rc<dyn Fn(Said)>, drafts: Option<Rc<dyn Fn(DraftEvent)>>) -> Result<HWND> {
+unsafe fn make((x, y): (i32, i32), sizes: Sizes, font: f32, hint: Vec<u16>, on: Rc<dyn Fn(Said)>, drafts: Option<Rc<dyn Fn(DraftEvent)>>, persistent: bool) -> Result<HWND> {
     unsafe {
         let module = GetModuleHandleW(None)?;
         let class = w!("sayhand line");
@@ -402,7 +455,7 @@ unsafe fn make((x, y): (i32, i32), sizes: Sizes, font: f32, hint: Vec<u16>, on: 
         SendMessageW(edit, WM_SETFONT, Some(WPARAM(letters.0 as usize)), Some(LPARAM(0)));
         let usual = SetWindowLongPtrW(edit, GWLP_WNDPROC, edit_proc as *const () as isize);
         USUAL.set(std::mem::transmute::<isize, WNDPROC>(usual));
-        let i = Rc::new(Inner { edit, letters, hint, sizes, on, drafts, draft: RefCell::default() });
+        let i = Rc::new(Inner { edit, letters, hint, sizes, on, drafts, persistent: Cell::new(persistent), draft: RefCell::default() });
         ROOM.set(Room { long: false, rows: 1, row });
         place(&i, ROOM.get());
         INNER.set(Some(i));
@@ -428,9 +481,14 @@ unsafe fn serve(edit: HWND) -> Option<String> {
         while GetMessageW(&mut m, None, 0, 0).as_bool() {
             // while an input method is at work it gets these keys, and they come under another name
             if m.message == WM_KEYDOWN && m.hwnd == edit && !COMPOSES.get() {
+                let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
+                // Test-only modifier marker on a message posted to our isolated EDIT.
+                // No keyboard injection and no production alternate submit path.
+                #[cfg(test)]
+                let ctrl = ctrl || m.lParam.0 == TEST_CTRL_ENTER;
                 match VIRTUAL_KEY(m.wParam.0 as u16) {
                     VK_ESCAPE => return None,
-                    VK_RETURN if GetKeyState(VK_SHIFT.0 as i32) >= 0 => {
+                    VK_RETURN if submit_key(inner().is_some_and(|i| i.persistent.get()), ctrl, GetKeyState(VK_SHIFT.0 as i32) < 0, COMPOSES.get()) => {
                         let line = text(edit).trim().to_string();
                         if !line.is_empty() {
                             return Some(line);
@@ -448,8 +506,94 @@ unsafe fn serve(edit: HWND) -> Option<String> {
 }
 
 #[cfg(test)]
+thread_local! { static TEST_DESKTOP: Cell<isize> = const { Cell::new(0) }; }
+
+#[cfg(test)]
+const TEST_CTRL_ENTER: isize = 0x5348_7E11;
+
+fn submit_key(persistent: bool, ctrl: bool, shift: bool, composing: bool) -> bool {
+    !composing && !shift && (!persistent || ctrl)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dedicated_requires_ctrl_enter_and_never_submits_candidate() {
+        assert!(!submit_key(true, false, false, false));
+        assert!(submit_key(true, true, false, false));
+        assert!(!submit_key(true, true, false, true));
+        assert!(!submit_key(true, true, true, false));
+        assert!(submit_key(false, false, false, false));
+    }
+
+    /// Real EDIT messages, only on a private Windows desktop. No IME process,
+    /// microphone, SendInput, ASR or model. Synthetic composition events exercise
+    /// the editor subclass and message loop, not a particular third-party IME.
+    #[test]
+    #[ignore]
+    fn native_dedicated_draft_rewrite_focus_and_submit() {
+        std::thread::spawn(|| unsafe {
+            use windows::Win32::System::StationsAndDesktops::*;
+            let desktop = CreateDesktopW(w!("sayhand-draft-message-test"), None, None, DESKTOP_CONTROL_FLAGS(0), GENERIC_ALL.0, None).unwrap();
+            SetThreadDesktop(desktop).unwrap();
+            TEST_DESKTOP.set(desktop.0 as isize);
+            let (events, rx) = std::sync::mpsc::channel();
+            let (field, _) = open_draft((10, 10), Sizes {short: 112,long:290,rows:5},14.0,"test", |_| {}, move |e| { let _ = events.send(e); }).unwrap();
+            let actual = GetThreadDesktop(field.thread).unwrap();
+            let name = |d: HDESK| {
+                let mut n = [0u16; 64];
+                GetUserObjectInformationW(HANDLE(d.0), UOI_NAME, Some(n.as_mut_ptr().cast()), 128, None).unwrap();
+                String::from_utf16_lossy(&n[..n.iter().position(|&x| x == 0).unwrap_or(n.len())])
+            };
+            assert_eq!(name(actual), name(desktop));
+            assert_ne!(name(actual), "Default");
+            let h = HWND(field.window as *mut _);
+            let e = FindWindowExW(Some(h), None, w!("EDIT"), None).unwrap();
+            let replace = |text: PCWSTR| { SendMessageW(e, WM_SETTEXT, None, Some(LPARAM(text.0 as isize))); };
+            let next_draft = |expected: &str| {
+                let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                loop {
+                    let event = rx.recv_timeout(until.saturating_duration_since(std::time::Instant::now())).unwrap();
+                    assert!(!matches!(event, DraftEvent::Submitted(_) | DraftEvent::Canceled));
+                    if matches!(event, DraftEvent::Draft(ref t) if t == expected) { break; }
+                }
+            };
+            replace(w!("查明天"));
+            next_draft("查明天");
+            SendMessageW(h, WM_ACTIVATE, Some(WPARAM(WA_INACTIVE as usize)), None);
+            assert!(is_open() && persistent_open());
+            replace(w!("查询明日"));
+            next_draft("查询明日");
+            field.dedicate(); // same field, no duplication
+            assert_eq!(FindWindowExW(Some(h), None, w!("EDIT"), None).unwrap(), e);
+            SendMessageW(e, WM_IME_STARTCOMPOSITION, None, None);
+            PostMessageW(Some(e), WM_KEYDOWN, WPARAM(VK_RETURN.0 as usize), LPARAM(TEST_CTRL_ENTER)).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            assert!(is_open(), "candidate confirmation is not task submission");
+            SendMessageW(e, WM_IME_ENDCOMPOSITION, None, None);
+            replace(w!("最后全文"));
+            next_draft("最后全文");
+            // Ordinary Enter is left to the native field.
+            PostMessageW(Some(e), WM_KEYDOWN, WPARAM(VK_RETURN.0 as usize), LPARAM(0)).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            assert!(is_open());
+            replace(w!("最终整理文本"));
+            next_draft("最终整理文本");
+            PostMessageW(Some(e), WM_KEYDOWN, WPARAM(VK_RETURN.0 as usize), LPARAM(TEST_CTRL_ENTER)).unwrap();
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            loop {
+                match rx.recv_timeout(until.saturating_duration_since(std::time::Instant::now())).unwrap() {
+                    DraftEvent::Submitted(x) => { assert_eq!(x, "最终整理文本"); break; }
+                    DraftEvent::Canceled => panic!("unexpected cancellation"),
+                    _ => {}
+                }
+            }
+            assert!(rx.try_iter().all(|e| !matches!(e, DraftEvent::Submitted(_))));
+            drop(field);
+        }).join().unwrap();
+    }
 
     #[test]
     fn it_gets_long_in_time_and_does_not_flutter() {

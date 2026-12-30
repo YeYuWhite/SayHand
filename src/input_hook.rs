@@ -207,7 +207,7 @@ impl Core {
             return (None, hide);
         }
         // what is typed for us is no takeover
-        if crate::type_box::is_open() {
+        if crate::type_box::is_focused() {
             return (None, hide);
         }
         self.lease.touched(true, now);

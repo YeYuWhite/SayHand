@@ -128,6 +128,7 @@ wait_screen_s = 600                # look again after waiting this long for the 
 away_s = 1800                      # disconnect after this many seconds without speech or input; 0: never. Only with GPT Live, silence costs nothing with the others
 
 [hotkeys]
+draft   = "ctrl+alt+space"          # open the dedicated text draft; Ctrl+Enter sends, Shift+Enter/Enter newline, Esc cancels; empty disables
 toggle  = "ctrl+alt+shift+f9"      # start / stop the session
 confirm = "ctrl+alt+shift+enter"   # confirm an irreversible step
 talk    = "f8"                     # hold it to talk, with [hear] always = false. One key: f1-f24, insert, home, end, pageup, pagedown, pause, scrolllock, printscreen, menu, right_ctrl, right_alt, mouse4, mouse5 (the side buttons); or modifiers together, such as ctrl+alt, ctrl+win, alt+shift. No other program sees it while it is held

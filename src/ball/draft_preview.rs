@@ -21,11 +21,19 @@ pub(super) enum Outcome {
 pub(super) struct Preview {
     next: u64,
     active: Option<(u64, Phase)>,
+    last: String,
+    revised: bool,
+    unchanged_prefix: usize,
+    focused: bool,
 }
 
 impl Preview {
     pub fn start(&mut self) -> u64 {
         self.next = self.next.checked_add(1).expect("input session counter exhausted");
+        self.last.clear();
+        self.revised = false;
+        self.unchanged_prefix = 0;
+        self.focused = false;
         self.active = Some((self.next, Phase::default()));
         self.next
     }
@@ -38,7 +46,14 @@ impl Preview {
         self.active.map(|(_, phase)| phase)
     }
 
+    pub fn revised(&self) -> bool { self.revised }
+    pub fn focused(&self) -> bool { self.focused }
+    pub fn unchanged_prefix(&self) -> usize { self.unchanged_prefix }
+
     pub fn close(&mut self) {
+        self.last.clear();
+        self.revised = false;
+        self.unchanged_prefix = 0;
         self.active = None;
     }
 
@@ -52,10 +67,14 @@ impl Preview {
                 if phase.composing {
                     return Outcome::Ignore;
                 }
-                // The native EDIT displays the user's words; keep only a character count here.
+                // Compare full snapshots. The common prefix is provisional and never locked or sent.
+                self.unchanged_prefix = self.last.chars().zip(text.chars()).take_while(|(a,b)| a == b).count();
+                self.revised = !text.starts_with(&self.last);
                 phase.chars = text.chars().count();
+                self.last = text;
                 Outcome::Update
             }
+            DraftEvent::Focus(active) => { self.focused = active; Outcome::Update }
             DraftEvent::Composing(active) => {
                 phase.composing = active;
                 Outcome::Update
@@ -124,6 +143,19 @@ mod tests {
         assert_eq!(p.receive(fresh, Draft("new".into())), Update);
         p.close();
         assert_eq!(p.receive(fresh, Submitted("new".into())), Ignore);
+    }
+
+    #[test]
+    fn imu_rewrite_and_undo_only_submit_the_latest_whole_draft() {
+        let mut p = Preview::default();
+        let id = p.start();
+        assert_eq!(p.receive(id, Draft("查明天".into())), Update);
+        assert_eq!(p.receive(id, Draft("查询明日".into())), Update);
+        assert!(p.revised());
+        assert_eq!(p.unchanged_prefix, 1);
+        assert_eq!(p.receive(id, Draft("查明天".into())), Update);
+        assert_eq!(p.receive(id, Submitted("查明天".into())), Submit("查明天".into()));
+        assert!(p.last.is_empty());
     }
 
     #[test]

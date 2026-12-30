@@ -4,6 +4,7 @@
 pub enum DraftEvent {
     Draft(String),
     Composing(bool),
+    Focus(bool),
     Submitted(String),
     Canceled,
 }

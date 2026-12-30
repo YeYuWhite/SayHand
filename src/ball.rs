@@ -160,6 +160,7 @@ struct State {
     trouble: Option<(Trouble, Instant)>,
     typing: Option<Room>,
     preview: Preview,
+    dedicated: bool,
     /// When the user stopped it, and what was to be seen then.
     stopped: Option<(Instant, Look)>,
     /// The user does not want to see it as long as nothing goes on.
@@ -178,10 +179,13 @@ impl State {
                 let phase = self.preview.phase().unwrap_or_default();
                 let note = if phase.composing {
                     format!("{} · {}", t("组字中", "Composing"), phase.chars)
+                } else if self.preview.revised() {
+                    format!("{} {}/{}", t("暂未改动", "Unchanged"), self.preview.unchanged_prefix(), phase.chars)
                 } else {
                     format!("{} · {}", t("草稿", "Draft"), phase.chars)
                 };
-                return Some(Look { typing: self.typing, note, mic: !f.typed_only && !f.mic, ..Look::ball(Pose::Rest) });
+                let note = if self.dedicated && !self.preview.focused() { format!("{} · {}", t("待聚焦", "Focus needed"), phase.chars) } else if self.dedicated { format!("{note} · Ctrl+↵") } else { note };
+                return Some(Look { typing: self.typing, note, mic: !self.dedicated && !f.typed_only && !f.mic, ..Look::ball(Pose::Rest) });
             }
             (_, Some((at, was))) if fresh(*at, PRESSED_FOR) => return Some(was.clone()),
             (_, Some((at, _))) if fresh(*at, STOPPED_STAYS) => return Some(Look::words(t("已停止", "Stopped"), Right::Nothing, Pose::Off)),
@@ -864,6 +868,7 @@ enum Cmd {
     Pointer(u32, Duration),
     Hint(String),
     Pressed(Press),
+    OpenDraft,
     /// What the user types needs so much room, and what they have typed.
     Room(u64, Room),
     Draft(u64, DraftEvent),
@@ -932,6 +937,8 @@ impl Ball {
         let _ = self.0.send(Cmd::Pressed(p));
     }
 
+    pub fn draft(&self) { let _ = self.0.send(Cmd::OpenDraft); }
+
     /// Only while nothing goes on; it comes out whenever somebody is listened to.
     pub fn hide(&self, yes: bool) {
         let _ = self.0.send(Cmd::Hide(yes));
@@ -995,7 +1002,7 @@ impl Stage {
     fn new(buttons: StopButton, own: Sender<Cmd>, wish: Box<dyn Fn(Wish)>) -> Result<Self> {
         let [x0, y0, x1, y1] = display((0, 0));
         let k = scaling((0, 0));
-        let state = State { face: Face::default(), engine: Engine::Off, note: None, hint: None, trouble: None, typing: None, preview: Preview::default(), stopped: None, hidden: false };
+        let state = State { face: Face::default(), engine: Engine::Off, note: None, hint: None, trouble: None, typing: None, preview: Preview::default(), dedicated: false, stopped: None, hidden: false };
         let d2 = D2::new()?;
         let layout = layout(&Look::ball(Pose::Rest), &d2, k);
         Ok(Self {
@@ -1131,7 +1138,8 @@ impl Stage {
                 }
             }
             Cmd::Hint(text) => self.state.hint = Some((text, now)),
-            Cmd::Pressed(Press::Ball) => self.type_now(),
+            Cmd::Pressed(Press::Ball) => self.type_now(false),
+            Cmd::OpenDraft => self.type_now(true),
             Cmd::Pressed(Press::Field) => {
                 if let Some(b) = &self.typing {
                     b.focus();
@@ -1193,8 +1201,12 @@ impl Stage {
         }
     }
 
-    fn type_now(&mut self) {
-        if self.state.typing.is_some() || self.state.engine != Engine::On {
+    fn type_now(&mut self, dedicated: bool) {
+        if let Some(b) = &self.typing {
+            if dedicated { self.state.dedicated = true; b.dedicate(); } else { b.focus(); }
+            return;
+        }
+        if self.state.engine != Engine::On {
             return;
         }
         let own = self.own.clone();
@@ -1202,6 +1214,7 @@ impl Stage {
         let (k, wide) = (self.k, self.screen[2] as f32 / self.k - 24.0);
         let sizes = Sizes { short: ((SHORT - WORDS - SIDE) * k) as i32, long: ((LONG.min(wide) - WORDS - SIDE) * k) as i32, rows: ROWS };
         let at = (self.screen[0] + self.screen[2] / 2 + ((WORDS - SHORT / 2.0) * k) as i32, self.screen[1] + ((TOP + 12.0) * k) as i32);
+        self.state.dedicated = dedicated;
         let id = self.state.preview.start();
         let said = move |s| {
             // The observed field emits Submitted/Canceled separately. Ignore the legacy Line
@@ -1212,7 +1225,8 @@ impl Stage {
         };
         let own = self.own.clone();
         let drafts = move |event| { let _ = own.send(Cmd::Draft(id, event)); };
-        match type_box::open_observed(at, sizes, FONT * k, hint, said, drafts) {
+        let opened = if dedicated { type_box::open_draft(at, sizes, FONT * k, t("语音输入法 · Ctrl+Enter 发送", "Voice IME · Ctrl+Enter"), said, drafts) } else { type_box::open_observed(at, sizes, FONT * k, hint, said, drafts) };
+        match opened {
             Ok((b, room)) => (self.typing, self.state.typing) = (Some(b), Some(room)),
             Err(e) => {
                 self.state.preview.close();
@@ -1223,6 +1237,7 @@ impl Stage {
 
     fn stop_typing(&mut self) {
         self.state.preview.close();
+        self.state.dedicated = false;
         (self.typing, self.state.typing) = (None, None);
     }
 
@@ -1503,7 +1518,7 @@ mod tests {
     }
 
     fn state(face: Face) -> State {
-        State { face, engine: Engine::On, note: None, hint: None, trouble: None, typing: None, preview: Preview::default(), stopped: None, hidden: false }
+        State { face, engine: Engine::On, note: None, hint: None, trouble: None, typing: None, preview: Preview::default(), dedicated: false, stopped: None, hidden: false }
     }
 
     fn bar(text: &str, stop: bool, moves: bool) -> Option<Bar> {

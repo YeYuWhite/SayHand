@@ -14,3 +14,28 @@ Open sayhand.exe, choose Demo or Real execution in Settings (start with a harmle
 
 ## Offline verification
 CI compiles the actual Windows entry point and tests its mode flag / revocation / safe native hook teardown, configuration migration, upstream wire code, UI DOM, IME draft and Rust-to-Python loopback speech events. Uses synthetic fixtures and a fake recognizer; no real desktop input, live account, externally transmitted user speech, or real Chinese ASR accuracy is tested.
+
+
+## Dedicated voice-IME draft
+
+Use Ctrl+Alt+Space (or the tray menu “Voice IME draft”). Configure
+`[hotkeys] draft = "ctrl+alt+space"` to another modified Space/function
+key, or an empty string to disable it. Existing hotkey conflicts and
+OS registration failures leave the tray menu available. A dedicated
+draft keeps its full text if the input method temporarily takes focus;
+use the shortcut again to return to the same field. Ctrl+Enter submits the
+entire current text, Enter adds a newline, Esc cancels the unsent draft.
+Ctrl+Z is the native EDIT undo. A candidate composition never submits.
+The count and common-prefix count after a rewrite are local provisional
+indicators, not stable text commitments. No drafts are sent to a model.
+When continuous listening was active, opening the explicit text draft
+pauses it; resume it yourself if wanted. Ordinary ball typing is unchanged.
+The native message test is synthetic, not a claim of WeChat IME compatibility.
+
+
+中文：先退出另一份 SayHand，再打开新预览版（默认演示，实操开关不变）。
+按 Ctrl+Alt+Space 打开草稿，使用微信输入法**自身设置的语音快捷键**，
+等候文字逐步进入并完成润色；Ctrl+Enter 发送完整文字，Esc 取消。
+快捷键冲突可修改 [hotkeys] draft，也可从托盘打开。
+此版本未验证微信输入法真实专有语音流程；CI 仅验证标准 Windows EDIT
+消息链，不需要下载新模型。草稿及相邻快照暂未改动的前缀都未确认、不上传。

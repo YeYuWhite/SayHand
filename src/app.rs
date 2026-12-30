@@ -143,6 +143,21 @@ impl App {
         true
     }
 
+    /// Opening a dedicated draft is a user action, not an instruction to the agent.
+    pub fn open_draft(&self) {
+        if self.guiding() || !self.running() || !self.mode.lock().unwrap().accepting() { return; }
+        if crate::type_box::persistent_open() {
+            self.ball.draft();
+            return;
+        }
+        if self.busy() { self.ball.told(Front::Note(t("请先停止当前任务", "Stop the current task first").into())); return; }
+        // Do not let continuous listening dispatch speech while the user is drafting.
+        let listening = { let f = self.face.lock().unwrap(); f.listens() || f.mic };
+        if listening { self.pause(true); }
+        self.hide(false);
+        self.ball.draft();
+    }
+
     pub fn execution_permit(&self) -> Arc<AtomicBool> { self.mode.lock().unwrap().permit() }
 
     pub fn hidden(&self) -> bool {
@@ -216,6 +231,7 @@ impl App {
     /// What the mouse and keyboard hook has found out.
     pub fn guard(&self, g: GuardEv) {
         if !self.mode.lock().unwrap().accepting() && !matches!(g, GuardEv::Stop | GuardEv::Halt | GuardEv::Takeover(..) | GuardEv::Session(false)) { return; }
+        if crate::type_box::persistent_open() && matches!(g, GuardEv::Talk(_) | GuardEv::Toggle | GuardEv::Session(true)) { return; }
         let listens = self.face.lock().unwrap().listens();
         let halt = g == GuardEv::Halt;
         if halt {
