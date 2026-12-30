@@ -1,7 +1,7 @@
 import base64, io, unittest, wave
 from aiohttp import FormData
 from aiohttp.test_utils import TestClient,TestServer
-from bridge import StablePreview,Session,make_app,PREVIEW,COMPLETE,MODEL,SEGMENT
+from bridge import StablePreview,Session,SherpaStream,make_app,PREVIEW,COMPLETE,MODEL,SEGMENT
 
 class FakeStream:
     def __init__(self):
@@ -33,6 +33,23 @@ def session_update(endpoints=False):
             "transcription":{"sayhand_segment_endpoints":endpoints}}}}}
 
 class PrefixTests(unittest.TestCase):
+    def test_sherpa_final_padding_keeps_input_sampling_rate(self):
+        class Stream:
+            def __init__(self): self.calls=[]
+            def accept_waveform(self,rate,samples): self.calls.append((rate,len(samples)))
+            def input_finished(self): pass
+        class Recognizer:
+            def create_stream(self): return Stream()
+            def is_ready(self,_): return False
+            def get_result(self,_): return ""
+        for rate in (8000,16000,24000,48000):
+            stream=SherpaStream(Recognizer())
+            stream.accept(b"\0\0"*100,rate)
+            with self.assertRaises(ValueError):
+                stream.accept(b"\0\0"*10,rate+1)
+            stream.finish()
+            self.assertEqual(stream.s.calls,[(rate,100),(rate,rate//2)])
+
     def test_revision_and_noncommitted(self):
         p=StablePreview()
         self.assertEqual(p.observe("open a")["stable_prefix"],"")

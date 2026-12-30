@@ -157,6 +157,7 @@ class SherpaStream:
     def __init__(self, recognizer):
         self.r = recognizer
         self.s = recognizer.create_stream()
+        self.input_rate = None
 
     def _decode(self) -> str:
         while self.r.is_ready(self.s):
@@ -165,6 +166,11 @@ class SherpaStream:
 
     def accept(self, pcm: bytes, sample_rate: int) -> str:
         import numpy as np
+        # The sherpa feature stream requires a fixed input sample rate;
+        # changing it can abort the whole native process, not raise Python.
+        if self.input_rate is not None and self.input_rate != sample_rate:
+            raise ValueError("Cannot change a recognizer stream's sample rate")
+        self.input_rate = sample_rate
         samples = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768
         self.s.accept_waveform(sample_rate, samples)
         return self._decode()
@@ -180,7 +186,9 @@ class SherpaStream:
 
     def finish(self) -> str:
         import numpy as np
-        self.s.accept_waveform(16000, np.zeros(8000,dtype=np.float32))
+        rate = self.input_rate or 16000
+        # Preserve the input rate in the same stream when flushing tail silence.
+        self.s.accept_waveform(rate, np.zeros(rate // 2, dtype=np.float32))
         self.s.input_finished()
         return self._decode()
 
