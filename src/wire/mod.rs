@@ -531,6 +531,8 @@ struct End {
     text: String,
     kept: Vec<Value>,
     usage: Value,
+    /// Only a tier explicitly returned by the provider.
+    service_tier: Option<String>,
     /// Why it ended, if that was no good reason: the kind of event and what the service says.
     bad: Option<(&'static str, String)>,
 }
@@ -547,6 +549,7 @@ impl End {
         let mut output: Vec<Value> = if text.is_empty() { vec![] } else { vec![json!({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": text}]})] };
         output.extend(self.calls.iter().map(|(name, id, args)| json!({"type": "function_call", "call_id": id, "name": name, "arguments": args})));
         let mut r = json!({"id": self.id, "output": output, "usage": self.usage, "kept": self.kept});
+        if let Some(tier) = self.service_tier { r["service_tier"] = json!(tier); }
         let kind = match self.bad {
             Some((kind, why)) => {
                 r["error"] = json!({"message": why});

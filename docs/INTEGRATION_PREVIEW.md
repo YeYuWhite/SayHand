@@ -1,0 +1,16 @@
+# SayHand v0.3.0 integration preview
+Based on official v0.3.0 (446e9c3), retaining its native third-party service discovery, separate reasoning and transcription services, three protocol families, account and automatic Fast fallback. Independent build; not a stable upstream release.
+
+- Settings home: **Demo / Real execution**. Every launch starts in Demo. Real execution requires explicitly selecting it. Switching back revokes input permission at once, releases held keys/buttons, and waits for the old executor and hook thread to end. A new task is never replayed merely by changing mode. Double Escape or Stop cancels the current task.
+- Standard F8 push-to-talk: partial recognition text is displayed locally. Release to submit the final transcript; double Escape discards it. A revisable partial never sends a new request to the model. Already running tasks and optional upstream always-listening/Live modes are separate. Stop them before recording another command if necessary.
+- Typed draft: local owned input box and native IME composition; only explicit submission starts a task. This does not read other programs' input or implement a WeChat/Doubao voice API.
+- Own services: use the official v0.3.0 setup screen to add compatible endpoints and separately select work/hearing providers. Migrates supported old named profiles and keeps legacy settings backup; older custom authentication headers/Gemini-specific configuration cannot be carried over automatically. An older batch transcription model remains usable. Local streaming bridge is optional and requires separate Sherpa model setup; see local_stream_asr/README.md.
+- Reported service tier is kept distinct from configured tier in usage.service_tier_evidence; null is unknown. A selected Fast setting does not prove that the provider actually returned priority service.
+
+## 安装和使用 / Try the preview
+Unpack the CI artifact into a new directory. Do not overwrite another SayHand install. The application preserves the single-instance lock: close the old application normally before starting the new one. Preview credentials and login are scoped to the existing preview account data directory, not the original upstream application's directory. Retain the old settings file and defaults in the independent preview folder on upgrade; the official update and legacy migration keep backups when adapting settings. No credentials or endpoints are bundled here.
+
+Open sayhand.exe, choose Demo or Real execution in Settings (start with a harmless blank test document), then hold F8 to speak and release to send, or click the ball for typed input. Demo never dispatches actual Windows input; explicit real mode may control the computer. Existing optional always-listening or GPT Live requires its own separate deliberate configuration and authorization. A final request may transmit task screenshots/text to the selected authorized service.
+
+## Offline verification
+CI compiles the actual Windows entry point and tests its mode flag / revocation / safe native hook teardown, configuration migration, upstream wire code, UI DOM, IME draft and Rust-to-Python loopback speech events. Uses synthetic fixtures and a fake recognizer; no real desktop input, live account, externally transmitted user speech, or real Chinese ASR accuracy is tested.

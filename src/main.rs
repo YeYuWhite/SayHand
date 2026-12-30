@@ -496,8 +496,9 @@ async fn run(mut cfg: config::Config, prompts: prompts::Prompts, mut args: Args,
     let generation = Arc::new(AtomicU64::new(1));
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
 
-    let body: Box<dyn input::InputSink> =
-        if execute { Box::new(input::RealInput::default()) } else { Box::new(input::DryInput { sim: sim.clone() }) };
+    let body: Box<dyn input::InputSink> = if execute {
+        Box::new(face.as_ref().map_or_else(input::RealInput::default, |a| input::RealInput::with_permission(a.execution_permit())))
+    } else { Box::new(input::DryInput { sim: sim.clone() }) };
     let ms = Duration::from_millis;
     let stop = face.as_ref().map(|a| a.buttons.clone()).unwrap_or_default();
     let tip = if sim.is_some() {
@@ -626,7 +627,7 @@ async fn run(mut cfg: config::Config, prompts: prompts::Prompts, mut args: Args,
             Hearing::Always { .. } | Hearing::Open(_) => app::Heard::Always,
             Hearing::Held(Some(_)) => app::Heard::Key(keys::pretty(&cfg.hotkeys.talk)),
             Hearing::Held(None) => app::Heard::Typing,
-        });
+        }, execute, generation.clone());
     }
     let number = generation.clone();
     // the job channel closes at the end, whatever that is; the executor releases every key before its thread ends

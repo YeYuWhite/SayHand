@@ -114,7 +114,7 @@ fn end(r: &Value, kind: &str) -> Vec<Value> {
         "response.failed" => Some(("response.failed", why())),
         _ => None,
     };
-    let mut out = End { id: format!("resp_{}", number()), calls, text, kept, usage: r["usage"].clone(), bad }.told();
+    let mut out = End { id: format!("resp_{}", number()), calls, text, kept, usage: r["usage"].clone(), service_tier: r["service_tier"].as_str().map(String::from), bad }.told();
     if let Some(last) = out.last_mut() {
         // the one by which the service knows it, for those who keep a line open
         last["response"]["origin"] = r["id"].clone();

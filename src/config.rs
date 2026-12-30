@@ -523,6 +523,8 @@ impl Config {
 
     /// What the file leaves open is as the program is delivered, which is not in everything the same for every provider.
     fn parse(text: &str, provider: Option<&str>) -> Result<Self, String> {
+        let upgraded = migrate_legacy_settings(text)?;
+        let text = upgraded.as_deref().unwrap_or(text);
         // on its own first: only then a mistake is reported with its line
         let mut c: Self = toml::from_str(text).map_err(|e| e.to_string())?;
         if let Some(p) = provider {
@@ -897,6 +899,126 @@ fn entries(text: &str) -> Vec<Entry> {
     all
 }
 
+/// Lift the 0.2 integration fork's named provider forms into 0.3's native services.
+/// No key is opened or copied. Keep exact credential variable names and destinations.
+pub fn migrate_legacy_settings(text: &str) -> Result<Option<String>, String> {
+    let mut doc: Table = toml::from_str(text).map_err(|e| e.to_string())?;
+    let old_model = doc.get("model").and_then(Value::as_table);
+    let old_providers = doc.get("provider").and_then(Value::as_table);
+    let fields = ["endpoint", "websocket", "max_output_tokens", "key_header"];
+    let legacy = old_model.is_some_and(|m| m.contains_key("custom_provider"))
+        || old_providers.is_some_and(|p| p.values().any(|v| v.as_table().is_some_and(|t| fields.iter().any(|f| t.contains_key(*f)))));
+    if !legacy { return Ok(None); }
+    let string = |v: Option<&Value>| v.and_then(Value::as_str).unwrap_or_default().to_string();
+    let selected = old_model.map_or(OPENAI.into(), |m| {
+        let n = string(m.get("provider"));
+        if n.is_empty() { OPENAI.into() } else { n }
+    });
+    let profiles = old_providers.cloned().unwrap_or_default();
+    let active = profiles.iter().find(|(n, _)| selected.eq_ignore_ascii_case(n)).and_then(|(_, v)| v.as_table()).cloned().unwrap_or_default();
+    let mut services = doc.get("service").and_then(Value::as_table).cloned().unwrap_or_default();
+    let mut providers = profiles.clone();
+    let mut work_id = None;
+    for (name, value) in &profiles {
+        let Some(profile) = value.as_table() else { continue };
+        let custom = ![OPENAI, DEEPSEEK].iter().any(|n| n.eq_ignore_ascii_case(name))
+            && (profile.get("url").is_some() && profile.get("model").is_some())
+            && (fields.iter().any(|f| profile.contains_key(*f)) || old_model.is_some_and(|m| m.contains_key("custom_provider")));
+        if !custom {
+            if let Some(t) = providers.get_mut(name).and_then(Value::as_table_mut) {
+                for f in fields { t.remove(f); }
+            }
+            continue;
+        }
+        let url = string(profile.get("url"));
+        let model = string(profile.get("model"));
+        let unsupported = matches!(string(profile.get("endpoint")).as_str(), "generate_content" | "gemini" | "generateContent")
+            || !string(profile.get("key_header")).trim().is_empty();
+        if unsupported {
+            if selected.eq_ignore_ascii_case(name) {
+                return Err("旧第三方服务使用了 0.3.0 尚不支持的 Gemini 协议或自定义鉴权头；请保留旧设置并在新版本中重新选择兼容服务".into());
+            }
+            providers.remove(name); // original file is retained in the migration backup
+            continue;
+        }
+        let key = string(profile.get("key_env"));
+        // Unnamed legacy slots never fall back to official OpenAI/DeepSeek credentials.
+        let key = if key.is_empty() {
+            let hash: String = crate::wincrypt::sha256(format!("{}\n{}", name.trim().to_ascii_lowercase(), url.trim().trim_end_matches('/')).as_bytes())[..16].iter().map(|b| format!("{b:02X}")).collect();
+            format!("SAYHAND_CUSTOM_{hash}_API_KEY")
+        } else { key };
+        if key.eq_ignore_ascii_case("OPENAI_API_KEY") || key.eq_ignore_ascii_case("DEEPSEEK_API_KEY") {
+            if selected.eq_ignore_ascii_case(name) {
+                return Err("旧第三方服务错误地共用了官方密钥变量；请在新版本中重新填写独立 API Key".into());
+            }
+            providers.remove(name);
+            continue;
+        }
+        let base: String = name.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' }).collect();
+        let base = format!("legacy_{base}");
+        let id = std::iter::once(base.clone()).chain((2..).map(|i| format!("{base}_{i}"))).find(|id| !services.contains_key(id)).unwrap();
+        let mut service = Table::new();
+        for (k,v) in [("name", name.clone()), ("url", url), ("model", model), ("key_env", key)] { service.insert(k.into(), Value::String(v)); }
+        services.insert(id.clone(), Value::Table(service));
+        providers.remove(name);
+        if selected.eq_ignore_ascii_case(name) { work_id = Some(id); }
+    }
+    let mut model = old_model.cloned().unwrap_or_default();
+    model.remove("custom_provider");
+    if let Some(id) = work_id.as_ref() {
+        let mut custom = Table::new();
+        custom.insert("service".into(), Value::String(id.clone()));
+        for field in ["effort", "think", "tier", "small_height", "keep_tokens", "price"] {
+            if let Some(v) = active.get(field) { custom.insert(field.into(), v.clone()); }
+        }
+        providers.insert(CUSTOM.into(), Value::Table(custom));
+        model.insert("provider".into(), Value::String(CUSTOM.into()));
+    }
+    let mut hear = doc.get("hear").and_then(Value::as_table).cloned().unwrap_or_default();
+    let live = string(active.get("live"));
+    let transcribe = active.get("transcribe").and_then(Value::as_str);
+    let mut speech = doc.get("transcribe").and_then(Value::as_table).cloned().unwrap_or_default();
+    if work_id.is_some() && !hear.contains_key("by") {
+        let old_speech = speech.get(OPENAI).and_then(Value::as_table).cloned().unwrap_or_default();
+        if transcribe == Some("") && live.is_empty() {
+            hear.insert("by".into(), Value::String(NOBODY.into()));
+            hear.insert("always".into(), Value::Boolean(false));
+        } else if (transcribe == Some(OPENAI) || live == "transcribe") && old_speech.contains_key("url") {
+            let url = string(old_speech.get("url"));
+            let model = string(old_speech.get("model"));
+            let key = string(old_speech.get("key_env"));
+            let key = if key.is_empty() && active.get("url").and_then(Value::as_str) == Some(url.as_str()) {
+                work_id.as_ref().and_then(|id| services.get(id)).and_then(Value::as_table).map_or(String::new(), |s| string(s.get("key_env")))
+            } else { key };
+            if key.is_empty() || key.eq_ignore_ascii_case("OPENAI_API_KEY") || key.eq_ignore_ascii_case("DEEPSEEK_API_KEY") {
+                return Err("旧独立转写服务需要独立的 key_env；请在新版本中重新配置听写服务".into());
+            }
+            let id = std::iter::once("legacy_speech".to_string()).chain((2..).map(|i| format!("legacy_speech_{i}"))).find(|id| !services.contains_key(id)).unwrap();
+            let mut service = Table::new();
+            for (k,v) in [("name", "Legacy speech".into()), ("url", url), ("speech_model", model), ("key_env", key)] { service.insert(k.into(), Value::String(v)); }
+            services.insert(id.clone(), Value::Table(service));
+            let mut custom = old_speech;
+            for k in ["url", "model", "key_env"] { custom.remove(k); }
+            custom.insert("service".into(), Value::String(id));
+            // A hands-free legacy session intentionally used batch, not a realtime microphone.
+            if live == "transcribe" { custom.insert("streaming_model".into(), Value::String(String::new())); }
+            speech.insert(CUSTOM.into(), Value::Table(custom));
+            hear.insert("by".into(), Value::String(CUSTOM.into()));
+            hear.insert("always".into(), Value::Boolean(live == "transcribe"));
+        } else {
+            // No conclusive custom speech setup: fail closed rather than start another microphone service.
+            hear.insert("by".into(), Value::String(NOBODY.into()));
+            hear.insert("always".into(), Value::Boolean(false));
+        }
+    }
+    doc.insert("model".into(), Value::Table(model));
+    doc.insert("provider".into(), Value::Table(providers));
+    if !services.is_empty() { doc.insert("service".into(), Value::Table(services)); }
+    if !hear.is_empty() { doc.insert("hear".into(), Value::Table(hear)); }
+    if !speech.is_empty() { doc.insert("transcribe".into(), Value::Table(speech)); }
+    toml::to_string_pretty(&doc).map(Some).map_err(|e| e.to_string())
+}
+
 /// The lines in which this file differs from the delivered one, to be written into the log, which people send to others. Addresses, names of
 /// keys and devices, folders and the words the user wants to be written right are nobody else's business: of a text only that there is one is
 /// told, unless it stands in a line that everybody has.
@@ -939,6 +1061,8 @@ pub fn renew(own: &str, old: &str, new: &str) -> String {
 /// An update never changes how the user is used to talk, whatever the program is delivered with from then on. `own`: their file before the
 /// update. `old`: as it was delivered then. `new`: their file after it.
 pub fn as_they_talk(own: &str, old: &str, new: String) -> Result<String, String> {
+    // Home::prepare backs up changed settings before writing the migrated file.
+    if let Some(upgraded) = migrate_legacy_settings(own)? { return Ok(upgraded); }
     let (theirs, before, now) = (entries(own), entries(old), entries(&new));
     let line = |all: &[Entry], path: &[&str]| all.iter().find(|e| e.on && e.path == path).map(|e| e.value.clone());
     let was = |path: &[&str]| line(&theirs, path).or_else(|| line(&before, path));
@@ -1024,6 +1148,68 @@ mod tests {
 
     fn read(text: &str) -> Result<Config, String> {
         Config::parse(text, None)?.settle(None)
+    }
+
+    #[test]
+    fn legacy_fork_profile_migrates_to_native_services_without_key_reads() {
+        let old = r#"
+[model]
+provider = "gateway"
+custom_provider = "gateway"
+[provider.openai]
+auth = "chatgpt"
+model = "gpt-6-test"
+tier = "fast"
+[provider.gateway]
+api = "openai"
+endpoint = "chat_completions"
+url = "https://gateway.example.test/v1"
+model = "test-model"
+key_env = "SAYHAND_CUSTOM_TEST_API_KEY"
+tier = ""
+effort = "high"
+websocket = false
+max_output_tokens = 8192
+live = ""
+transcribe = "openai"
+[transcribe.openai]
+url = "http://127.0.0.1:18769/v1"
+model = "batch"
+streaming_model = "stream"
+key_env = "SAYHAND_CUSTOM_TEST_SPEECH_KEY"
+"#;
+        let output = migrate_legacy_settings(old).unwrap().unwrap();
+        assert!(migrate_legacy_settings(&output).unwrap().is_none());
+        let cfg = read(&output).unwrap();
+        assert_eq!(cfg.provider.api, Api::Custom);
+        assert_eq!(cfg.provider.model, "test-model");
+        assert_eq!(cfg.provider.key_env, "SAYHAND_CUSTOM_TEST_API_KEY");
+        assert_eq!(cfg.provider.effort, "high");
+        assert_eq!(cfg.named(OPENAI).unwrap().auth, AuthMode::Chatgpt);
+        assert_eq!(cfg.named(OPENAI).unwrap().model, "gpt-6-test");
+        assert_eq!(cfg.named(OPENAI).unwrap().tier, FAST);
+        let speech = cfg.transcriber().unwrap().unwrap();
+        assert_eq!(speech.api, Api::Custom);
+        assert_eq!(speech.streaming_model, "stream");
+        assert_eq!(speech.key_env, "SAYHAND_CUSTOM_TEST_SPEECH_KEY");
+        assert_eq!(speech.url, "http://127.0.0.1:18769/v1");
+        assert!(cfg.whole());
+        let off = old.replace("transcribe = \"openai\"", "transcribe = \"\"");
+        assert!(read(&off).unwrap().transcriber().unwrap().is_none());
+        let open = old.replace("live = \"\"", "live = \"transcribe\"");
+        let cfg = read(&open).unwrap();
+        assert!(cfg.hears_all() && cfg.duplex().is_none());
+        assert!(cfg.transcriber().unwrap().unwrap().streaming_model.is_empty());
+    }
+
+    #[test]
+    fn official_legacy_chatgpt_and_transcribe_config_are_unchanged() {
+        let old = "[provider.openai]\nauth = 'chatgpt'\nmodel = 'gpt-test'\ntier = 'fast'\n[transcribe.openai]\nmodel = 'batch'\nstreaming_model = 'live'\n";
+        assert!(migrate_legacy_settings(old).unwrap().is_none());
+        let cfg = read(old).unwrap();
+        assert_eq!(cfg.provider.auth, AuthMode::Chatgpt);
+        assert_eq!(cfg.provider.tier, FAST);
+        assert_eq!(cfg.transcriber_of(Ear::OpenAi).unwrap().streaming_model, "live");
     }
 
     /// What the file says is what counts without it: for each provider, for its listener and for whoever writes down speech.

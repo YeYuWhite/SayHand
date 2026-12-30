@@ -46,6 +46,16 @@ main.back>:not(header){--from:-18px}
 .rows.many{margin:0 -14px;padding:0 14px;border-top:0;background:linear-gradient(var(--line) 0 0) 14px 0/calc(100% - 28px) 1px no-repeat;overflow:hidden auto;flex:0 1 auto;min-height:56px;scrollbar-width:thin;scrollbar-color:#d5d7dc transparent}
 .row{position:relative;display:flex;align-items:center;gap:14px;width:100%;min-height:58px;padding:6px 0;border-bottom:1px solid var(--line);font-size:16px}
 .row>*{position:relative}
+.execution-card{flex:none;padding:10px 12px;border:1px solid var(--line);border-radius:13px;margin:2px 0 8px;font-size:13px;line-height:1.35}
+.execution-head{display:flex;align-items:center;justify-content:space-between;gap:8px;font-weight:600}
+.execution-controls{display:flex;gap:6px;margin:7px 0}
+.execution-controls button{flex:1;min-height:35px;text-align:center;border-radius:8px;background:var(--soft);color:var(--sub);font-size:14px}
+.execution-controls button[aria-pressed=true]{background:var(--btn);color:#fff}
+.execution-controls button[aria-pressed=true][data-mode=execute]{background:var(--bad)}
+.execution-controls button:disabled{opacity:.65}
+.execution-help{margin:0;color:var(--sub)}
+.execution-warning{margin:4px 0 0;color:var(--bad)}
+.execution-status{font-weight:400;color:var(--sub);text-align:right}
 .rows.close .row{min-height:48px;padding:3px 0}
 .close .seg{height:40px}
 .close .thumb{height:34px}
@@ -240,6 +250,10 @@ button.row:active kbd,.keys.new kbd{transform:translateY(2px);box-shadow:0 0 0 1
 const NAMES = { deepseek: "DeepSeek", api: "OpenAI", gpt: "GPT" };
 const WORDS = {
   zh: {
+  executionTitle: "操作模式", executionDemo: "演示模式", executionReal: "实际执行", executionCurrent: "当前：",
+  executionSwitching: "正在切换至", executionUnavailable: "状态尚未确认", executionRejected: "切换未获批准",
+  executionExplain: "演示模式仅展示拟执行的操作；每次启动默认演示。",
+  executionWarning: "实际执行可控制键盘和鼠标；连续按两次 Esc 紧急停止。",
     plan: "ChatGPT 订阅", next: "继续", skip: "跳过", start: "开始", back: "返回", cancel: "取消",
     connect: "连接", connecting: "正在连接…", connected: "已连接", getKey: "获取 API Key", paste: "粘贴", privacy: "隐私", browser: "在浏览器中继续", best: "推荐", usage: "管理用量", swap: "更换", cut: "断开连接", out: "退出登录",
     work: "操作模型", hear: "听写模型", custom: "自定义", customApi: "自定义 API", unset: "未设置", noHear: "订阅不含听写", oneMore: "还差这一步", planOneMore: "ChatGPT 订阅已连接。\n订阅不含听写，还差这一步。", needKey: "ChatGPT 订阅不含听写，需要一个 API Key", shared: "和操作模型共用", typeOnly: "先不设置，用打字", tryType: "点小球打字",
@@ -252,6 +266,10 @@ const WORDS = {
     ideas: [["干活更积极", "干活更积极"], ["少说话", "少说话"], ["多等我确认", "多等我确认，动手前先问我"], ["主要教我怎么做", "主要教我怎么做，不要替我操作"], ["默认用…浏览器", "默认用 … 浏览器"]],
   },
   en: {
+  executionTitle: "Execution mode", executionDemo: "Demo mode", executionReal: "Real execution", executionCurrent: "Current: ",
+  executionSwitching: "Switching to ", executionUnavailable: "Status not confirmed", executionRejected: "Switch was rejected",
+  executionExplain: "Demo shows proposed actions only; every launch starts in demo mode.",
+  executionWarning: "Real execution can control your keyboard and mouse. Press Esc twice to stop immediately.",
     plan: "ChatGPT plan", next: "Continue", skip: "Skip", start: "Start", back: "Back", cancel: "Cancel",
     connect: "Connect", connecting: "Connecting…", connected: "Connected", getKey: "Get an API key", paste: "Paste", privacy: "Privacy", browser: "Continue in your browser", best: "Recommended", usage: "Manage usage", swap: "Change", cut: "Disconnect", out: "Sign out",
     work: "Action model", hear: "Speech model", custom: "Custom", customApi: "Custom API", unset: "Not set", noHear: "Not part of the plan", oneMore: "One more step", planOneMore: "ChatGPT plan connected.\nIt doesn’t include speech: one more step.", needKey: "The ChatGPT plan doesn’t include speech. It needs an API key", shared: "Same key as the action model", typeOnly: "Not now, I’ll type", tryType: "Click the ball and type",
@@ -291,6 +309,8 @@ const tell = (what, more) => host && host.postMessage({ do: what, ...more });
 // rows: the switches, [{ id, name, value, options: [[value, name], …] }], name and options are keys of WORDS or shown as they are; speed is that of GPT, with why: "", or why it is not fast although that was chosen: account, project, now; speed-deepseek and speed-custom are those of the others, one for all of the user's own services; precise-deepseek and precise-custom, on or off: every click is looked at once more before it is done.
 // page: the one to begin with, if there is one. talk: { mode: key | open, key: "f8", name: "F8", mic: "", mics: ["…"], looking: the microphones are still being looked for }. prefs: { lines: ["…"], most, log }: one of them may have several paragraphs; most is how long all of them together may be; log: there is something to clear.
 let state = null;
+let executionAwaiting = null;
+let executionRejected = false;
 // Where the user is. page: hello, first, hearing, mic, talk, ready, home, model, key, custom, service, login, prefs, pref: one of these alone. from: where "back" leads. id: the service that is being changed, "": a new one; up: where it was opened. side: work or hear, what is being chosen. tab: whose settings are open there.
 // was: the one that is open alone, as it stands in the list, null: a new one; text: as it is now; at: how far down the list was.
 // edit: another key is being typed although there is one. form, test: the user's own service, as typed and what came of trying it. names: the models it says it has, { of: which address and key, n: which question, all: [[id, full], …], null while it is asked }. pick: the list of microphones is open.
@@ -662,6 +682,61 @@ const services = () => el("div", { class: "rows many", style: "margin-top:14px;b
     text(w("edit"), () => change(x), { id: "edit-" + x.id, "aria-label": w("edit") + " " + x.name }), on ? icon("on") : el("span", { style: "width:18px" }));
 }), el("button", { class: "row", id: "add", onclick: () => move({ page: "service", id: "", up: view.page, form: {} }) }, el("span", { class: "fill" }, w("add")), icon("more")));
 
+// Only the native application can acknowledge that an execution mode actually took effect.
+const executionKnown = () => ["demo", "execute"].includes(state?.status?.execution_mode);
+const executionMode = () => state?.status?.execution_mode === "execute" ? "execute" : "demo";
+const executionRequested = () => executionAwaiting ?? (state?.status?.execution_pending ? state.status.execution_requested : null);
+const executionBusy = () => !!state?.status?.execution_pending || executionAwaiting !== null;
+const executionName = (mode) => w(mode === "execute" ? "executionReal" : "executionDemo");
+// Explicit disarming is safe even while arming is pending; do not send repeated
+// disarms while one is already being acknowledged.
+const canDisarm = () => executionAwaiting !== "demo"
+  && !(state?.status?.execution_pending && state.status.execution_requested === "demo")
+  && (executionRequested() === "execute" || executionMode() === "execute");
+const executionDisabled = (mode) => mode === "demo"
+  ? (!executionKnown() && executionAwaiting !== "execute") || (executionBusy() && !canDisarm())
+  : !executionKnown() || executionBusy() || !state?.status?.running;
+function requestExecution(mode) {
+  if (executionDisabled(mode) || (mode === "demo" ? !canDisarm() : mode === executionMode())) return;
+  executionAwaiting = mode;
+  executionRejected = false;
+  renderExecution();
+  tell("execution-mode", { mode });
+}
+function acceptExecutionAck(message) {
+  // Periodic/full-state snapshots can predate our click (especially a cancellation
+  // back to demo). They never acknowledge a new local request. An explicit ack for
+  // the latest requested mode is required, even when the backend rejected it.
+  if (executionAwaiting !== null && message?.execution_ack === executionAwaiting
+      && typeof message.execution_accepted === "boolean") {
+    executionAwaiting = null;
+    executionRejected = !message.execution_accepted;
+  }
+}
+function executionStatusText() {
+  const current = executionKnown() ? w("executionCurrent") + executionName(executionMode()) : w("executionUnavailable");
+  if (executionBusy()) return current + " · " + w("executionSwitching") + executionName(executionRequested());
+  return executionRejected ? current + " · " + w("executionRejected") : current;
+}
+function renderExecution() {
+  const label = document.getElementById("execution-status");
+  if (label) label.textContent = executionStatusText();
+  for (const mode of ["demo", "execute"]) {
+    const button = document.getElementById("execution-" + mode);
+    if (!button) continue;
+    button.setAttribute("aria-pressed", String(executionKnown() && mode === executionMode()));
+    button.disabled = executionDisabled(mode);
+  }
+}
+function executionCard() {
+  return el("section", { class: "execution-card", "aria-label": w("executionTitle") },
+    el("div", { class: "execution-head" }, w("executionTitle"), el("span", { id: "execution-status", class: "execution-status", role: "status", "aria-live": "polite" }, executionStatusText())),
+    el("div", { class: "execution-controls", role: "group", "aria-label": w("executionTitle") },
+      ["demo", "execute"].map((mode) => el("button", { id: "execution-" + mode, "data-mode": mode, "aria-pressed": String(executionKnown() && mode === executionMode()), disabled: executionDisabled(mode), onclick: () => requestExecution(mode) }, executionName(mode)))),
+    el("p", { class: "execution-help" }, w("executionExplain")),
+    el("p", { class: "execution-warning" }, w("executionWarning")));
+}
+
 // --- the pages ---
 
 const any = () => !!state.work;
@@ -730,6 +805,7 @@ const PAGES = {
     return [
       space(90),
       el("div", { class: "said", role: "status" }, view.said && el("span", {}, view.said)),
+      executionCard(),
       el("div", { class: "cards", style: "margin:2px 0 14px" }, ["work", "hear"].map((side) =>
         el("button", { class: "card" + (state[side] ? "" : " miss"), id: side, onclick: () => open(side) }, el("span", { class: "top" }, w(side), icon(side)), el("b", { class: big(side).length > 14 && "long" }, big(side)), el("small", {}, small(side) || "\u00a0")))),
       el("div", { class: "rows close" },
@@ -1059,10 +1135,21 @@ function learn(s) {
   for (const side of ["work", "hear"]) last[side] = s.service[side] || last[side];
 }
 const SAYS = {
+  status(m) {
+    if (!state) return;
+    // An earlier arm acknowledgement may arrive after an explicit cancellation.
+    // It may report the actual runner, but never completes that newer request.
+    state.status = m.status;
+    acceptExecutionAck(m);
+    renderExecution();
+  },
   // everything there is to show; sent at the start and after every change
   state(m) {
     const start = !state;
+    const sameSettings = !start && JSON.stringify({ ...state, status: null }) === JSON.stringify({ ...m.state, status: null });
     learn(m.state);
+    renderExecution();
+    if (sameSettings) return;
     if (start && state.page === "speak" && any()) return move({ page: "home", pick: true });
     if (start && (state.page === "work" || state.page === "hear") && any()) return open(state.page);
     if (start) return move(state.first ? { page: "hello", setup: true } : { page: any() ? "home" : "first", setup: !any() });

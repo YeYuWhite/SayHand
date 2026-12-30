@@ -3,6 +3,7 @@ use crate::action::Action;
 use crate::keys::{ALT, CTRL, SHIFT, WIN, extended};
 use crate::sim::Sim;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, POINT};
 use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
@@ -157,8 +158,19 @@ fn process_elevated(pid: u32) -> bool {
 
 #[derive(Default)]
 pub struct RealInput {
+    /// A GUI runner may lose permission while it is finishing. CLI uses no such gate.
+    permission: Option<Arc<AtomicBool>>,
     held: Vec<u16>,
     buttons: Vec<Button>,
+}
+
+impl RealInput {
+    pub fn with_permission(permission: Arc<AtomicBool>) -> Self {
+        Self { permission: Some(permission), held: Vec::new(), buttons: Vec::new() }
+    }
+    fn allowed(&self) -> bool {
+        self.permission.as_ref().is_none_or(|p| p.load(Ordering::SeqCst))
+    }
 }
 
 fn send(inputs: &[INPUT]) -> bool {
@@ -204,6 +216,7 @@ impl InputSink for RealInput {
     }
 
     fn move_to(&mut self, x: i32, y: i32) -> bool {
+        if !self.allowed() { return false; }
         let m = |i| unsafe { GetSystemMetrics(i) };
         let nx = normalized(x, m(SM_XVIRTUALSCREEN), m(SM_CXVIRTUALSCREEN));
         let ny = normalized(y, m(SM_YVIRTUALSCREEN), m(SM_CYVIRTUALSCREEN));
@@ -222,6 +235,8 @@ impl InputSink for RealInput {
     }
 
     fn button(&mut self, b: Button, down: bool) -> bool {
+        // Only release our own held buttons after revocation.
+        if !self.allowed() && (down || !self.buttons.contains(&b)) { return false; }
         self.buttons.retain(|&h| h != b);
         if down {
             self.buttons.push(b);
@@ -238,6 +253,7 @@ impl InputSink for RealInput {
     }
 
     fn key(&mut self, vk: u16, down: bool) -> bool {
+        if !self.allowed() && (down || !self.held.contains(&vk)) { return false; }
         self.held.retain(|&h| h != vk);
         if down {
             self.held.push(vk);
@@ -246,11 +262,11 @@ impl InputSink for RealInput {
     }
 
     fn unicode(&mut self, unit: u16) -> bool {
-        send(&[keyboard(0, unit, KEYEVENTF_UNICODE, 0), keyboard(0, unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, 0)])
+        self.allowed() && send(&[keyboard(0, unit, KEYEVENTF_UNICODE, 0), keyboard(0, unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, 0)])
     }
 
     fn wheel(&mut self, delta: i32) -> bool {
-        mouse(MOUSEEVENTF_WHEEL, 0, 0, delta)
+        self.allowed() && mouse(MOUSEEVENTF_WHEEL, 0, 0, delta)
     }
 
     fn foreground(&self) -> u64 {
@@ -360,4 +376,24 @@ mod tests {
             }
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn execution_mode_revocation_blocks_real_input_without_sending_windows_events() {
+    let permit = Arc::new(AtomicBool::new(false));
+    let mut input = RealInput::with_permission(permit.clone());
+    // No OS calls are reached because the gate is closed before all of these operations.
+    assert!(!input.move_to(1, 1));
+    assert!(!input.button(Button::Left, true));
+    assert!(!input.button(Button::Left, false));
+    assert!(!input.key(65, true));
+    assert!(!input.key(65, false));
+    assert!(!input.unicode(65));
+    assert!(!input.wheel(120));
+    assert!(input.held.is_empty() && input.buttons.is_empty());
+    permit.store(true, Ordering::SeqCst);
+    assert!(input.allowed()); // inspect only; never inject a real event in CI
+    permit.store(false, Ordering::SeqCst);
+    assert!(!input.allowed());
 }

@@ -52,6 +52,8 @@ const LATE_MS: u32 = 1500;
 /// If the page is still not there after this time, it is loaded once more, each time with twice the patience. After that it is not going to come.
 const AGAIN: usize = 2;
 const AGAIN_MS: u32 = 4000;
+const STATUS: usize = 3;
+const STATUS_MS: u32 = 500;
 const LOADS: u32 = 3;
 /// What drew the page has ended.
 const LOST: u32 = WM_APP + 4;
@@ -441,6 +443,7 @@ impl Window {
             "ready" => {
                 self.ready = true;
                 let _ = unsafe { KillTimer(Some(self.hwnd), AGAIN) };
+                unsafe { SetTimer(Some(self.hwnd), STATUS, STATUS_MS, None); }
                 self.state();
                 let _ = self.fit(m["scale"].as_f64().unwrap_or(1.0));
                 let (tell, app) = (self.teller(), self.app.clone());
@@ -468,6 +471,12 @@ impl Window {
                     self.hear();
                 }
                 self.state();
+            }
+            "execution-mode" => {
+                if let Some(execute) = crate::app::execution_mode_request(m) {
+                    let accepted = self.app.set_execution_mode(execute);
+                    self.say(&json!({"say":"status","status":self.app.status(),"execution_ack":if execute {"execute"} else {"demo"},"execution_accepted":accepted}));
+                }
             }
             "reset" => {
                 match self.app.accounts().reset() {
@@ -765,6 +774,7 @@ fn why_not(why: &str) -> String {
 /// Everything the page shows.
 fn state_of(app: &App, mics: &[String]) -> Value {
     let mut s = app.accounts().state(mics);
+    s["status"] = app.status();
     s["first"] = app.guiding().into();
     s["page"] = (*WANTED.lock().unwrap()).into();
     s["services"] = more(app, s["services"].take());
@@ -855,6 +865,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 }
             });
         }
+        WM_TIMER if w.0 == STATUS => with(&mut |x| { if x.ready { x.say(&json!({"say":"status","status":x.app.status()})); } }),
         LOST => with(&mut |x| x.load_again()),
         ANEW => with(&mut |x| x.state()),
         WM_SIZE => with(&mut |x| x.fill()),
@@ -866,6 +877,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
         },
         // the page goes first, then the window it is in
         WM_CLOSE => unsafe {
+            let _ = KillTimer(Some(h), STATUS);
             let _ = ShowWindow(h, SW_HIDE);
             PostQuitMessage(0)
         },

@@ -206,6 +206,7 @@ pub enum Ev {
     Written(u64, Result<String, String>, Unwritten),
     /// What has been said so far; the key is still held.
     SoFar(u64, SoFar),
+    SpeechPreview(u64, String),
     /// Whether somebody is speaking while the key is held, or what they said is not written down yet.
     Speaks(u64, bool),
     /// Whether so many bytes of that are enough to begin with.
@@ -1328,6 +1329,7 @@ impl Agent {
             Ev::Track(n) => self.on_track(n),
             Ev::Written(id, words, left) => self.on_written(id, words, left),
             Ev::SoFar(id, s) => self.on_so_far(id, s),
+            Ev::SpeechPreview(id, words) => self.on_speech_preview(id, words),
             Ev::Speaks(id, more) => self.on_speaks(id, more),
             Ev::Clear(id, len, clear) => self.on_clear(id, len, clear),
             Ev::Meant(m) => self.on_meant(m),
@@ -1353,6 +1355,12 @@ impl Agent {
         // it goes on after the end, if that is certain
         let again = self.stands_by() && self.surely_for_us() && self.flights.values().any(|f| !f.quick && !f.looks() && f.known.heard > t.over.0);
         let working = (self.begun() || asked) && t.engaged && (t.finished.is_none() || again) && (at_work || named) && self.confirm.is_none();
+        if self.whole() {
+            if let Some(preview) = self.speech_preview() {
+                let label = if self.key_is_down() { ui::t("预览（松开提交）", "Preview (release to submit)") } else { ui::t("正在确认最终转写", "Finalizing transcript") };
+                return Some(self.at_the_top(&format!("{label}  {}", ui::tail(preview, 44)), true, false));
+            }
+        }
         let text = match &self.name {
             _ if self.recording() => return Some(self.at_the_top("聆听中", working, false)),
             _ if self.listening() && !self.key_is_down() => return Some(self.at_the_top("正在转写", working, true)),

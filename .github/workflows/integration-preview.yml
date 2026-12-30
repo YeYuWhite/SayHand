@@ -1,0 +1,101 @@
+name: SayHand Windows integration preview
+on:
+  push:
+    branches: [feat/v0.3.0-integration]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: preview-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  offline-protocol:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: python -m pip install aiohttp==3.12.15
+      - run: python -m unittest discover -s tools/local_stream_asr -p test_bridge.py -v
+      - run: npm ci --prefix tools/ui
+      - run: npm test --prefix tools/ui
+  windows-native:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      CARGO_BUILD_JOBS: '3'
+      RUST_TEST_THREADS: '2'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_HOME: C:\cargo-preview
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Toolchain
+        shell: pwsh
+        run: |
+          rustup default stable-x86_64-pc-windows-msvc
+          rustc --version
+          cargo --version
+          cmake --version
+          python -m pip install aiohttp==3.12.15
+      - name: Cache build dependencies (public CI only)
+        id: rust-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            C:\cargo-preview\registry
+            target/debug/.fingerprint
+            target/debug/build
+            target/debug/deps
+            target/.rustc_info.json
+          key: windows-msvc-preview-v1-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          restore-keys: |
+            windows-msvc-preview-v1-${{ hashFiles('Cargo.lock') }}-
+            windows-msvc-preview-v1-
+      - name: Compile native tests
+        run: cargo test --locked --no-run -j 3
+      - name: Save reusable dependency builds after compilation
+        if: success() && steps.rust-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            C:\cargo-preview\registry
+            target/debug/.fingerprint
+            target/debug/build
+            target/debug/deps
+            target/.rustc_info.json
+          key: windows-msvc-preview-v1-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+      - name: Native safe preview and provider tests
+        shell: pwsh
+        run: |
+          $env:SAYHAND_TEST_PYTHON_BRIDGE = '1'
+          $filters = @('type_box::', 'draft_preview::', 'draft_status_row_does_not_cover_native_edit', 'speech_preview_', 'write_along::tests::', 'accounts::tests::', 'wire::tests::', 'legacy_', 'own_service_tests', 'hearing_tests', 'what_the_user_has_switched_off', 'service_tier_evidence_never_substitutes_configured_value', 'execution_mode_', 'input_hook::tests::')
+          foreach ($filter in $filters) {
+            cargo test --locked -j 3 $filter -- --test-threads=2
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - name: Build GUI and CLI with explicitly selected session execution
+        run: cargo build --locked -j 3
+      - name: Package portable preview (no settings or credentials)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force preview | Out-Null
+          Copy-Item target/debug/sayhand.exe preview/sayhand.exe
+          Copy-Item target/debug/terminal.exe preview/sayhand.com
+          Copy-Item LICENSE,docs/INTEGRATION_PREVIEW.md preview/
+          Copy-Item tools/local_stream_asr -Recurse preview/local_stream_asr
+          python tools/third_party.py preview/THIRD-PARTY-LICENSES.txt
+          Get-FileHash preview/sayhand.exe -Algorithm SHA256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SayHand-v0.3.0-integration-preview-Windows-x64
+          path: preview/
+          retention-days: 7

@@ -129,6 +129,7 @@ impl Worker {
                     }
                     // it had been there for a while, and may have been dead all the time
                     line = None;
+                    so_far(String::new());
                     self.serve(&mut line, &mut sound, &mut heard, &mut seconds, &so_far).await
                 } => Some(r),
                 // stopped in the meantime
@@ -167,6 +168,7 @@ impl Worker {
         let (mut told, mut open, mut ended) = (0, true, None);
         let before = *seconds;
         let (mut words, mut item, mut slower) = (String::new(), None, Slower::to(self.line.rate()));
+        let (mut preview_item, mut preview_revision): (Option<String>, u64) = (None, 0);
         loop {
             // nothing leaves this computer before somebody has said something
             if told == 0 && heard.len() > SILENCE && !speaks(heard) {
@@ -202,6 +204,20 @@ impl Worker {
                 e = event(ws) => e?,
                 _ = tokio::time::sleep_until((ended.unwrap_or_else(Instant::now) + LAST_WORDS).into()), if ended.is_some() => bail!("最后几个字没有等到"),
             };
+            // The local streaming bridge sends revisable full snapshots, not append-only deltas.
+            if e["type"] == "sayhand.input_audio_transcription.preview" {
+                if ended.is_none() && e["committed"].as_bool() == Some(false) {
+                    if let (Some(id), Some(revision), Some(text)) = (e["item_id"].as_str(), e["revision"].as_u64(), e["text"].as_str()) {
+                        if preview_item.as_deref().is_none_or(|old| old == id) && revision > preview_revision {
+                            preview_item = Some(id.into());
+                            preview_revision = revision;
+                            words = text.into();
+                            so_far(words.clone());
+                        }
+                    }
+                }
+                continue;
+            }
             match self.line.told(&e, &mut words) {
                 Told::SoFar(words) if ended.is_none() => so_far(words),
                 Told::Item(i) => item = Some(i).filter(|i| !i.is_empty()),
@@ -338,6 +354,45 @@ mod tests {
             };
             tokio::join!(said, talk).0
         }
+    }
+
+    #[tokio::test]
+    async fn local_python_bridge_snapshots_then_final() {
+        if std::env::var_os("SAYHAND_TEST_PYTHON_BRIDGE").is_none() {
+            eprintln!("SKIP cross-language test: set SAYHAND_TEST_PYTHON_BRIDGE=1");
+            return;
+        }
+        use std::{io::{BufRead, BufReader}, process::{Child, Command, Stdio}};
+        struct Bridge(Child);
+        impl Drop for Bridge { fn drop(&mut self) { let _ = self.0.kill(); let _ = self.0.wait(); } }
+        let mut bridge = Bridge(Command::new("python").arg("-u").arg("tools/local_stream_asr/serve_test.py")
+            .stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().expect("start local test bridge"));
+        let output = bridge.0.stdout.take().unwrap();
+        let mut reader = BufReader::new(output);
+        let mut address = String::new();
+        reader.read_line(&mut address).unwrap();
+        let port = address.trim().parse::<u16>().expect("test bridge advertised loopback port");
+        let url = format!("http://127.0.0.1:{port}/v1");
+        let d = desk("python-bridge", &url);
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (preview_tx, mut preview_rx) = mpsc::unbounded_channel();
+        let done = d.along.write(rx, move |p| { let _ = preview_tx.send(p); });
+        let input = async {
+            tx.send(speech(0.5)).context("first test audio rejected")?;
+            let first = tokio::time::timeout(Duration::from_secs(8), preview_rx.recv()).await.context("first preview timeout")?.context("transcription ended before first preview")?;
+            assert_eq!(first, "open a");
+            tx.send(speech(0.5)).context("second test audio rejected")?;
+            let second = tokio::time::timeout(Duration::from_secs(8), preview_rx.recv()).await.context("second preview timeout")?.context("transcription ended before second preview")?;
+            assert_eq!(second, "open app");
+            // No final result is possible until the real client commits the audio stream.
+            drop(tx);
+            anyhow::Ok(())
+        };
+        let (said, input) = tokio::time::timeout(Duration::from_secs(25), async { tokio::join!(done, input) }).await.expect("bounded local bridge test");
+        let said = said.expect("native client failed against the actual local Python bridge");
+        input.unwrap();
+        assert_eq!(said.text, "open the app");
+        assert_eq!(said.before.as_deref(), Some("open app"));
     }
 
     #[tokio::test]

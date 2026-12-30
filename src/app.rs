@@ -11,11 +11,13 @@ use crate::overlay::{Press, StopButton};
 use crate::prompts::{Home, read_text};
 use crate::trouble::{Cure, Trouble};
 use crate::ui::{Face, Front, t};
-use crate::{Args, settings_window, tray, ui};
+use crate::{settings_window, tray, ui};
+mod execution_mode;
+pub(crate) use execution_mode::request_from_message as execution_mode_request;
 use anyhow::{Context, Result};
 use futures_util::FutureExt;
 use std::panic::AssertUnwindSafe;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -31,6 +33,7 @@ const REREAD: Duration = Duration::from_millis(800);
 enum Order {
     /// Something was changed. `now`: it cannot wait until the task is done.
     Changed { now: bool },
+    ExecutionChanged,
     Wish(Wish),
     Quit,
 }
@@ -63,7 +66,7 @@ impl Switch {
 
     /// What the work begins with.
     fn args(&self) -> Vec<String> {
-        let mut all = vec!["--execute".into()];
+        let mut all = Vec::new();
         if !self.0.load(Ordering::Relaxed) {
             all.push("--start".into());
         }
@@ -79,6 +82,7 @@ pub struct App {
     orders: UnboundedSender<Order>,
     /// Into the work, while there is one.
     work: Mutex<Option<UnboundedSender<Ev>>>,
+    mode: Mutex<execution_mode::Mode>,
     face: Mutex<Face>,
     /// The first account was connected just now, so the user is told how to begin, once the settings window is gone.
     fresh: AtomicBool,
@@ -108,6 +112,36 @@ impl App {
     pub fn running(&self) -> bool {
         self.work.lock().unwrap().is_some()
     }
+
+    pub fn status(&self) -> serde_json::Value {
+        let running = self.running();
+        let face = self.face.lock().unwrap();
+        let mode = self.mode.lock().unwrap();
+        serde_json::json!({
+            "running": running, "paused": !running || !face.open,
+            "hidden": self.hidden(), "listening": face.mic, "offline": face.lost,
+            "execution_mode": if mode.active() { "execute" } else { "demo" },
+            "execution_requested": if mode.requested() { "execute" } else { "demo" },
+            "execution_pending": mode.pending(),
+        })
+    }
+
+    /// The local settings window is the only way to arm GUI input for this process.
+    pub fn set_execution_mode(&self, execute: bool) -> bool {
+        if self.guiding() { return false; }
+        let mut mode = self.mode.lock().unwrap();
+        let changed = mode.request(execute);
+        let accepted = mode.requested() == execute;
+        drop(mode);
+        if !changed { return accepted; }
+        // New input permissions are issued only after the previous session fully exits.
+        self.guard(GuardEv::Halt);
+        self.hide(false);
+        let _ = self.orders.send(Order::ExecutionChanged);
+        true
+    }
+
+    pub fn execution_permit(&self) -> Arc<AtomicBool> { self.mode.lock().unwrap().permit() }
 
     pub fn hidden(&self) -> bool {
         self.hidden.load(Ordering::Relaxed)
@@ -179,6 +213,7 @@ impl App {
 
     /// What the mouse and keyboard hook has found out.
     pub fn guard(&self, g: GuardEv) {
+        if !self.mode.lock().unwrap().accepting() && !matches!(g, GuardEv::Stop | GuardEv::Halt | GuardEv::Takeover(..) | GuardEv::Session(false)) { return; }
         let listens = self.face.lock().unwrap().listens();
         let halt = g == GuardEv::Halt;
         if halt {
@@ -201,9 +236,10 @@ impl App {
     }
 
     /// The work has begun.
-    pub fn up(&self, tx: UnboundedSender<Ev>, heard: Heard) {
+    pub fn up(&self, tx: UnboundedSender<Ev>, heard: Heard, execute: bool, generation: Arc<AtomicU64>) {
         *self.heard.lock().unwrap() = heard;
         *self.work.lock().unwrap() = Some(tx);
+        self.mode.lock().unwrap().up(execute, generation);
         self.greet();
         self.refresh_tray();
     }
@@ -221,6 +257,7 @@ impl App {
     }
 
     fn down(&self) {
+        self.mode.lock().unwrap().down();
         *self.work.lock().unwrap() = None;
         *self.face.lock().unwrap() = Face::default();
         self.buttons.set_all(vec![]);
@@ -266,7 +303,8 @@ impl App {
 
     fn wish(self: &Arc<Self>, w: Wish) {
         match w {
-            Wish::Line(l) => self.send(Ev::Typed(Typed::Line(l))),
+            Wish::Line(l) if self.mode.lock().unwrap().accepting() => self.send(Ev::Typed(Typed::Line(l))),
+            Wish::Line(_) => {},
             Wish::Press(Press::Menu) => self.menu(),
             Wish::Mend(x) => match x.cure() {
                 Some(Cure::Settings) => self.settings(self.accounts().page_about(x)),
@@ -312,7 +350,7 @@ async fn work(app: &Arc<App>, orders: &mut UnboundedReceiver<Order>) -> End {
         Ok(x) => x,
         Err(e) => return End::Failed(format!("{e:#}")),
     };
-    let args = Args { rest: app.off.args() };
+    let (execute, args) = app.mode.lock().unwrap().begin(app.off.args());
     let run = AssertUnwindSafe(crate::run(cfg, prompts, args, Some(app.clone()))).catch_unwind();
     tokio::pin!(run);
     let (mut again, mut at_once, mut tick) = (false, false, tokio::time::interval(Duration::from_millis(300)));
@@ -330,6 +368,8 @@ async fn work(app: &Arc<App>, orders: &mut UnboundedReceiver<Order>) -> End {
                     (again, at_once) = (true, at_once | now);
                     tick.reset();
                 }
+                Some(Order::ExecutionChanged) if app.mode.lock().unwrap().requested() != execute => break End::Again,
+                Some(Order::ExecutionChanged) => {},
                 Some(Order::Wish(w)) => app.wish(w),
             },
             _ = tick.tick(), if again && (at_once || !app.busy()) => break End::Again,
@@ -337,8 +377,12 @@ async fn work(app: &Arc<App>, orders: &mut UnboundedReceiver<Order>) -> End {
     };
     // before it is up there is nothing yet that has to be let go
     if app.running() {
+        app.mode.lock().unwrap().revoke();
         app.send(Ev::Leave);
-        let _ = tokio::time::timeout(LETS_GO, &mut run).await;
+        if tokio::time::timeout(LETS_GO, &mut run).await.is_err() {
+            app.ball.told(Front::Note(t("正在等待上一会话安全结束", "Waiting for the previous session to stop safely").into()));
+            let _ = (&mut run).await;
+        }
     }
     end
 }
@@ -386,6 +430,7 @@ async fn engine(app: Arc<App>, mut orders: UnboundedReceiver<Order>) {
                 End::Quit => return,
                 End::Again => continue,
                 End::Failed(why) => {
+                    app.mode.lock().unwrap().failed();
                     let known = Trouble::of(&why, app.accounts().api());
                     trouble = Some(known.and_then(Trouble::cure).unwrap_or(Cure::Again));
                     page = known.map_or("", |k| app.accounts().page_about(k));
@@ -403,7 +448,7 @@ async fn engine(app: Arc<App>, mut orders: UnboundedReceiver<Order>) {
         loop {
             match orders.recv().await {
                 None | Some(Order::Quit) => return,
-                Some(Order::Changed { .. }) => break,
+                Some(Order::Changed { .. } | Order::ExecutionChanged) => break,
                 Some(Order::Wish(Wish::Press(Press::Mend))) => match trouble {
                     Some(Cure::Again) => break,
                     Some(Cure::Settings) => app.settings(page),
@@ -439,6 +484,7 @@ pub fn start(guide: bool) -> Result<()> {
         folder: home.0,
         orders,
         work: Mutex::default(),
+        mode: Mutex::default(),
         face: Mutex::default(),
         fresh: AtomicBool::new(false),
         read: Mutex::default(),

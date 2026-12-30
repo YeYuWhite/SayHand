@@ -151,7 +151,7 @@ impl Reading {
         // word for word, with the signs on its thoughts; only an empty text is turned down
         let content: Vec<Value> = blocks.into_iter().map(|b| b.1).filter(|b| b["type"] != "text" || b["text"].as_str().is_some_and(|t| !t.trim().is_empty())).collect();
         let kept = if content.is_empty() { vec![] } else { vec![json!({"role": "assistant", "content": content})] };
-        End { id: self.id.clone(), calls, text, kept, usage: usage(&std::mem::take(&mut self.usage)), bad }.told()
+        End { id: self.id.clone(), calls, text, kept, usage: usage(&std::mem::take(&mut self.usage)), service_tier: None, bad }.told()
     }
 }
 

@@ -53,6 +53,7 @@ pub struct Reading {
     /// Of each call: the id of the item, how it was told, and whether it is complete.
     calls: Vec<Call>,
     usage: Value,
+    service_tier: Option<String>,
     stop: Option<String>,
 }
 
@@ -67,7 +68,7 @@ impl Default for Reading {
         let mut message = Map::new();
         message.insert("role".into(), json!("assistant"));
         message.insert("content".into(), json!(""));
-        Self { id: format!("chat_{}", number()), message, calls: vec![], usage: Value::Null, stop: None }
+        Self { id: format!("chat_{}", number()), message, calls: vec![], usage: Value::Null, service_tier: None, stop: None }
     }
 }
 
@@ -185,6 +186,7 @@ impl Reading {
 
     pub fn take(&mut self, v: &Value) -> Vec<Value> {
         let choice = &v["choices"][0];
+        if let Some(tier) = v["service_tier"].as_str() { self.service_tier = Some(tier.into()); }
         if let Some(u) = [&v["usage"], &choice["usage"]].into_iter().find(|u| u.is_object()) {
             self.usage = usage(u);
         }
@@ -248,7 +250,7 @@ impl Reading {
                 a => object(a).to_string(),
             });
         }
-        let end = End { id: self.id.clone(), calls, text, kept: vec![Value::Object(kept)], usage: self.usage.take(), bad };
+        let end = End { id: self.id.clone(), calls, text, kept: vec![Value::Object(kept)], usage: self.usage.take(), service_tier: self.service_tier.take(), bad };
         out.extend(end.told());
         out
     }

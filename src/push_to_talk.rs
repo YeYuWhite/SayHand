@@ -43,6 +43,8 @@ pub(super) struct Talk {
     words: Option<Result<String, String>>,
     /// What is written down while the user is still talking.
     so_far: String,
+    /// A revisable local display only. Never send this value to the model.
+    preview: String,
     /// When the last word of that was spoken.
     pub(super) ended: Instant,
     /// Somebody is speaking, or what they said is not written down yet.
@@ -163,7 +165,9 @@ impl Agent {
 
     pub(super) fn listening_line(&self) -> String {
         let begun = self.talks.iter().rev().find(|t| t.held.is_some()).map(|t| (t.open, t.since.elapsed().as_secs()));
+        let preview = self.speech_preview();
         let line = match begun {
+            _ if preview.is_some() => format!("{}  {}", ui::t("预览（未提交）", "Preview (not submitted)"), ui::tail(preview.unwrap_or_default(), 50)),
             Some((false, _)) => "○ 正在打开麦克风".into(),
             Some((_, s)) => format!("● 录音 {s} 秒 {}", self.monitor.volume()),
             None if self.listening() => "… 转写中".into(),
@@ -215,7 +219,8 @@ impl Agent {
         self.write_down(transcriber, Some(held), move |id| async move {
             let ((to, sound), over) = (mpsc::unbounded_channel(), Arc::new(AtomicBool::new(false)));
             let coming = { let to = so_far.clone(); move |more| drop(to.send(Ev::Speaks(id, more))) };
-            let so_far = move |s: SoFar| if !s.words.is_empty() { drop(so_far.send(Ev::SoFar(id, s))) };
+            // A held key only submits on final recognition. Partial revisions never trigger the agent.
+            let so_far = move |s: SoFar| drop(so_far.send(Ev::SpeechPreview(id, s.words)));
             let words = async {
                 let Some(line) = by.along(&ledger) else { return open_mic::along(by.clone(), sound, over.clone(), ledger.clone(), log.clone(), (so_far, coming)).await };
                 // word by word, so whoever goes on speaking is heard anyway
@@ -270,7 +275,7 @@ impl Agent {
             (at, spoke) = (now, true);
         }
         self.by_hand = Some((at, spoke));
-        let written = self.talks.iter().any(|t| t.held.is_some() && !t.so_far.is_empty());
+        let written = self.talks.iter().any(|t| t.held.is_some() && (!t.so_far.is_empty() || !t.preview.is_empty()));
         if now - at > if spoke { THROUGH } else { NOTHING_SAID } || now.saturating_duration_since(self.last_voice) > ONLY_NOISE {
             if spoke && (written || now - at > THROUGH) { self.on_talk(false) } else { self.on_no_talk() }
         }
@@ -279,7 +284,7 @@ impl Agent {
     /// The keys to talk with were the beginning of a shortcut for another program.
     pub(super) fn on_no_talk(&mut self) {
         // whoever has said something by then has only let go of them in another way
-        if self.talks.iter().any(|t| t.held.is_some() && !t.so_far.is_empty()) {
+        if self.talks.iter().any(|t| t.held.is_some() && (!t.so_far.is_empty() || !t.preview.is_empty())) {
             return self.on_talk(false);
         }
         self.talks.retain(|t| t.held.is_none());
@@ -295,7 +300,7 @@ impl Agent {
 
     pub(super) fn talk_begins(&mut self, typed: bool, held: Option<oneshot::Sender<()>>, words: Option<Result<String, String>>) -> u64 {
         let (id, now) = (self.next_id(), Instant::now());
-        self.talks.push_back(Talk { id, since: now, typed, held, open: false, words, so_far: String::new(), ended: now, more: false, passed: String::new(), stop: None });
+        self.talks.push_back(Talk { id, since: now, typed, held, open: false, words, so_far: String::new(), preview: String::new(), ended: now, more: false, passed: String::new(), stop: None });
         id
     }
 
@@ -332,6 +337,21 @@ impl Agent {
             };
             let _ = tx.send(Ev::Written(id, words, left));
         });
+    }
+
+    /// Display an untrusted, revisable ASR result. Never changes the task or starts a flight.
+    pub(super) fn on_speech_preview(&mut self, id: u64, words: String) {
+        let Some(t) = self.talks.iter_mut().find(|t| t.id == id && !t.typed && t.words.is_none()) else { return };
+        let preview: String = words.chars().filter(|c| !c.is_control()).take(4096).collect();
+        if t.preview == preview { return; }
+        let first = t.preview.is_empty() && !preview.is_empty();
+        t.preview = preview;
+        if first { self.log.ev("speech_preview_ready", json!({"id": id, "ms": t.since.elapsed().as_millis() as u64})); }
+        self.last_voice = Instant::now();
+    }
+
+    pub(super) fn speech_preview(&self) -> Option<&str> {
+        self.talks.iter().rev().find(|t| !t.typed && t.words.is_none()).map(|t| t.preview.as_str()).filter(|p| !p.is_empty())
     }
 
     /// The key is held, and this much is written down.

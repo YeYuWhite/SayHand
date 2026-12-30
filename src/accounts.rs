@@ -456,6 +456,17 @@ impl Accounts {
     fn write_but(&self, lines: Lines, gone: Option<&str>) -> Result<()> {
         let path = self.0.settings();
         let mut all = read_text(&path)?;
+        if let Some(upgraded) = crate::config::migrate_legacy_settings(&all).map_err(anyhow::Error::msg)? {
+            // A standalone upgrade directory might not carry defaults/settings.toml, so preserve
+            // the complete legacy source before the first native settings write.
+            use std::io::Write;
+            let number = (1..).find(|n| !path.with_extension(format!("legacy-v02-{n}.toml")).exists()).unwrap();
+            let backup = path.with_extension(format!("legacy-v02-{number}.toml"));
+            let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(backup)?;
+            file.write_all(all.as_bytes())?;
+            file.sync_all()?;
+            all = upgraded;
+        }
         for (section, key, value) in lines {
             all = with_line(&all, &section, key, &value).map_err(anyhow::Error::msg)?;
         }

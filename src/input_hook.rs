@@ -375,20 +375,49 @@ unsafe extern "system" fn mouse_proc(code: i32, w: WPARAM, l: LPARAM) -> LRESULT
     unsafe { CallNextHookEx(None, code, w, l) }
 }
 
-/// The hooks are there as long as this is.
-pub struct Hooks(u32);
+/// A hook is released on its installing thread, including on partial startup failure.
+struct InstalledHook(HHOOK);
+
+impl Drop for InstalledHook {
+    fn drop(&mut self) {
+        let _ = unsafe { UnhookWindowsHookEx(self.0) };
+    }
+}
+
+/// The hooks are there as long as this is. Dropping this waits for their thread.
+pub struct Hooks {
+    id: u32,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
 
 impl Drop for Hooks {
     fn drop(&mut self) {
-        let _ = unsafe { PostThreadMessageW(self.0, WM_QUIT, WPARAM(0), LPARAM(0)) };
+        if let Some(thread) = self.thread.take() {
+            finish_thread(thread, || unsafe {
+                PostThreadMessageW(self.id, WM_QUIT, WPARAM(0), LPARAM(0)).is_ok()
+            });
+        }
     }
+}
+
+/// A failed post can mean the queue was full, or the thread already exited.
+/// Never let a replacement set of hooks start while the old thread is alive.
+fn finish_thread(thread: std::thread::JoinHandle<()>, mut quit: impl FnMut() -> bool) {
+    while !thread.is_finished() && !quit() {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let _ = thread.join();
 }
 
 /// Install the hooks on a dedicated thread. `generation` is bumped right inside the hook, so the executor stops without
 /// waiting for any other thread.
 pub fn start(core: Core, generation: Arc<AtomicU64>, on: impl Fn(GuardEv) + Send + 'static) -> Result<Hooks> {
     let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || unsafe {
+    let thread = std::thread::Builder::new().spawn(move || unsafe {
+        // PostThreadMessage requires a message queue, even if shutdown comes
+        // immediately after the caller learns that the hooks are ready.
+        let mut msg = MSG::default();
+        let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
         let sink = move |ev| {
             if matches!(ev, GuardEv::Takeover(..) | GuardEv::Stop | GuardEv::Halt | GuardEv::Front(Press::Ball)) {
                 generation.fetch_add(1, Ordering::Relaxed);
@@ -397,22 +426,71 @@ pub fn start(core: Core, generation: Arc<AtomicU64>, on: impl Fn(GuardEv) + Send
         };
         STATE.set(Some((core, Box::new(sink))));
         let module = GetModuleHandleW(None).ok().map(|m| m.into());
-        let hooks = SetWindowsHookExW(WH_KEYBOARD_LL, Some(key_proc), module, 0)
-            .and_then(|k| Ok((k, SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), module, 0)?)));
-        let up = hooks.as_ref().ok().copied();
-        let _ = tx.send(hooks.map(|_| Hooks(GetCurrentThreadId())).map_err(|e| anyhow!("无法安装键鼠钩子：{e}")));
-        let Some((keys, mouse)) = up else { return };
-        let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {}
-        let _ = (UnhookWindowsHookEx(keys), UnhookWindowsHookEx(mouse));
-    });
-    rx.recv()?
+        let keys = match SetWindowsHookExW(WH_KEYBOARD_LL, Some(key_proc), module, 0) {
+            Ok(k) => InstalledHook(k),
+            Err(e) => {
+                let _ = tx.send(Err(anyhow!("无法安装键盘钩子：{e}")));
+                return;
+            }
+        };
+        let mouse = match SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), module, 0) {
+            Ok(m) => InstalledHook(m),
+            Err(e) => {
+                drop(keys);
+                let _ = tx.send(Err(anyhow!("无法安装鼠标钩子：{e}")));
+                return;
+            }
+        };
+        if tx.send(Ok(GetCurrentThreadId())).is_ok() {
+            // 0 is WM_QUIT; -1 is an error. Neither should keep the thread alive.
+            while GetMessageW(&mut msg, None, 0, 0).0 > 0 {}
+        }
+        // Unhook before releasing the callback state and terminating the thread.
+        drop(mouse);
+        drop(keys);
+        STATE.set(None);
+    })?;
+    match rx.recv() {
+        Ok(Ok(id)) => Ok(Hooks { id, thread: Some(thread) }),
+        Ok(Err(e)) => {
+            let _ = thread.join();
+            Err(e)
+        }
+        Err(e) => {
+            let _ = thread.join();
+            Err(e.into())
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::keys::vk;
+
+    #[test]
+    fn teardown_waits_for_the_thread_even_if_first_quit_post_fails() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done = finished.clone();
+        let thread = std::thread::spawn(move || {
+            rx.recv().unwrap();
+            done.store(true, Ordering::Release);
+        });
+        let mut posts = 0;
+        finish_thread(thread, || {
+            posts += 1;
+            if posts == 1 { false } else { tx.send(()).is_ok() }
+        });
+        assert_eq!(posts, 2);
+        assert!(finished.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn teardown_joins_already_ended_thread() {
+        let thread = std::thread::spawn(|| {});
+        finish_thread(thread, || true);
+    }
 
     /// A core with a keyboard: knows which modifiers are really down.
     struct Desk {

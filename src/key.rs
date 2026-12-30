@@ -63,8 +63,13 @@ impl Key {
     }
 }
 
+// This fork upgrades the existing integration-preview profile, never installed SayHand's data.
+pub(crate) const DATA_DIR: &str = ".sayhand-integration-preview";
+
 /// The keys entered in the settings window, each in a file of its own that only this Windows user on this machine can read.
 pub struct Safe(PathBuf);
+
+fn data_folder(home: PathBuf) -> PathBuf { home.join(DATA_DIR) }
 
 impl Safe {
     pub fn usual() -> Option<Self> {
@@ -72,7 +77,7 @@ impl Safe {
             // what is really there belongs to whoever runs the tests
             return Some(Self(std::env::temp_dir().join(format!("sayhand-test-user-{}", std::process::id()))));
         }
-        Some(Self(PathBuf::from(std::env::var_os("USERPROFILE")?).join(concat!(".", env!("CARGO_PKG_NAME")))))
+        Some(Self(data_folder(PathBuf::from(std::env::var_os("USERPROFILE")?))))
     }
 
     /// Other things that belong to the user and not to one version of the program are here as well.
@@ -166,6 +171,29 @@ mod tests {
         std::fs::write(&path, format!("{name}=\n")).unwrap();
         assert!(Key::load(name, &path).is_err(), "the empty line of the example counts as missing");
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn integration_preview_keeps_its_previous_directory_and_legacy_slots() {
+        let home = PathBuf::from("synthetic-profile");
+        assert_eq!(data_folder(home.clone()), home.join(".sayhand-integration-preview"));
+        assert_ne!(data_folder(home.clone()), home.join(".sayhand"));
+        let safe = Safe(std::env::temp_dir().join(format!("sayhand-legacy-key-test-{}", std::process::id())));
+        let legacy = "SAYHAND_CUSTOM_0123456789ABCDEF0123456789ABCDEF_API_KEY";
+        let native = "SAYHAND_KEY_NATIVE_TEST";
+        // Same encrypted bytes/layout as 0.2 integration preview, with no origin metadata.
+        safe.put(legacy, "synthetic-legacy-key").unwrap();
+        assert_eq!(safe.get(legacy).as_deref(), Some("synthetic-legacy-key"));
+        assert_eq!(safe.only_for(legacy), None);
+        // Existing and new native slots coexist independently with 0.3 origin metadata.
+        safe.put_for(native, "synthetic-native-key", "https://native.example.test").unwrap();
+        assert_eq!(safe.get(native).as_deref(), Some("synthetic-native-key"));
+        assert_eq!(safe.only_for(native).as_deref(), Some("https://native.example.test"));
+        safe.put_for(legacy, "synthetic-updated-key", "https://legacy.example.test").unwrap();
+        assert_eq!(safe.get(legacy).as_deref(), Some("synthetic-updated-key"));
+        assert_eq!(safe.only_for(legacy).as_deref(), Some("https://legacy.example.test"));
+        assert_eq!(safe.get(native).as_deref(), Some("synthetic-native-key"));
+        std::fs::remove_dir_all(&safe.0).unwrap();
     }
 
     #[test]

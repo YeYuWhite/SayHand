@@ -97,8 +97,8 @@ struct Store(PathBuf);
 
 impl Store {
     fn usual() -> Result<Self> {
-        let home = std::env::var_os("USERPROFILE").context("缺少 USERPROFILE")?;
-        Ok(Self(PathBuf::from(home).join(concat!(".", env!("CARGO_PKG_NAME"))).join("chatgpt.dat")))
+        let safe = crate::key::Safe::usual().context("缺少 USERPROFILE")?;
+        Ok(Self(safe.folder().join("chatgpt.dat")))
     }
 
     fn load(&self) -> Result<Option<Saved>> {
@@ -698,6 +698,15 @@ pub fn status() -> String {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+
+    #[test]
+    fn chatgpt_store_uses_the_same_isolated_folder_as_keys() {
+        let store = Store::usual().unwrap();
+        let safe = crate::key::Safe::usual().unwrap();
+        assert_eq!(store.0, safe.folder().join("chatgpt.dat"));
+        assert_ne!(store.0.parent().unwrap().file_name().unwrap(), ".sayhand");
+    }
+
     use crate::fast::Why;
 
     /// A small web server on this machine. `f` gets each request (head and body) and says what to answer.
