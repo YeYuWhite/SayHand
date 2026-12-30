@@ -25,6 +25,7 @@ pub(super) struct Preview {
     revised: bool,
     unchanged_prefix: usize,
     focused: bool,
+    remote_waiting: bool,
 }
 
 impl Preview {
@@ -34,6 +35,7 @@ impl Preview {
         self.revised = false;
         self.unchanged_prefix = 0;
         self.focused = false;
+        self.remote_waiting = false;
         self.active = Some((self.next, Phase::default()));
         self.next
     }
@@ -48,6 +50,7 @@ impl Preview {
 
     pub fn revised(&self) -> bool { self.revised }
     pub fn focused(&self) -> bool { self.focused }
+    pub fn remote_waiting(&self) -> bool { self.remote_waiting }
     pub fn unchanged_prefix(&self) -> usize { self.unchanged_prefix }
 
     pub fn close(&mut self) {
@@ -74,6 +77,7 @@ impl Preview {
                 self.last = text;
                 Outcome::Update
             }
+            DraftEvent::RemoteWaiting => { self.remote_waiting = true; Outcome::Update }
             DraftEvent::Focus(active) => { self.focused = active; Outcome::Update }
             DraftEvent::Composing(active) => {
                 phase.composing = active;

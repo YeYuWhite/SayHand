@@ -145,6 +145,7 @@ impl App {
 
     /// Opening a dedicated draft is a user action, not an instruction to the agent.
     pub fn open_draft(&self) {
+        if crate::rustmote::active() { return; }
         if self.guiding() || !self.running() || !self.mode.lock().unwrap().accepting() { return; }
         if crate::type_box::persistent_open() {
             self.ball.draft();
@@ -156,6 +157,18 @@ impl App {
         if listening { self.pause(true); }
         self.hide(false);
         self.ball.draft();
+    }
+
+    pub fn open_remote_draft(&self, session: Arc<crate::rustmote::Session>) -> bool {
+        if self.guiding() || !self.running() || crate::type_box::is_open() { return false; }
+        let mode = self.mode.lock().unwrap();
+        if !mode.accepting() { return false; }
+        session.bind_runner(mode.permit());
+        drop(mode);
+        let idle = { let f = self.face.lock().unwrap(); !f.mic && !f.hears && !f.listens() && f.question.is_none() && !f.bar.as_ref().is_some_and(|b| b.stop) };
+        if !idle { return false; }
+        self.hide(false);
+        self.ball.remote_draft(session)
     }
 
     pub fn execution_permit(&self) -> Arc<AtomicBool> { self.mode.lock().unwrap().permit() }
@@ -231,10 +244,10 @@ impl App {
     /// What the mouse and keyboard hook has found out.
     pub fn guard(&self, g: GuardEv) {
         if !self.mode.lock().unwrap().accepting() && !matches!(g, GuardEv::Stop | GuardEv::Halt | GuardEv::Takeover(..) | GuardEv::Session(false)) { return; }
-        if crate::type_box::persistent_open() && matches!(g, GuardEv::Talk(_) | GuardEv::Toggle | GuardEv::Session(true)) { return; }
+        if (crate::type_box::persistent_open() || crate::rustmote::active()) && matches!(g, GuardEv::Talk(_) | GuardEv::Toggle | GuardEv::Session(true) | GuardEv::Front(Press::Mic)) { return; }
         let listens = self.face.lock().unwrap().listens();
         let halt = g == GuardEv::Halt;
-        if halt {
+        if halt || (crate::rustmote::active() && g == GuardEv::Stop) {
             // to be seen before anything has come of it
             self.ball.pressed(Press::Stop);
         }
@@ -249,6 +262,7 @@ impl App {
     }
 
     pub fn pause(&self, yes: bool) {
+        if !yes && crate::rustmote::active() { return; }
         self.off.turn(yes);
         self.send(Ev::Guard(GuardEv::Session(!yes)));
     }
@@ -321,8 +335,18 @@ impl App {
 
     fn wish(self: &Arc<Self>, w: Wish) {
         match w {
-            Wish::Line(l) if self.mode.lock().unwrap().accepting() => self.send(Ev::Typed(Typed::Line(l))),
+            Wish::Line(l) if !crate::rustmote::active() && self.mode.lock().unwrap().accepting() => self.send(Ev::Typed(Typed::Line(l))),
             Wish::Line(_) => {},
+            Wish::RemoteLine(l, session) => {
+                let idle = !self.busy();
+                // Keep the selected runner locked through the synchronous send;
+                // do not send a stale draft to a new mode/runner after restart.
+                // Read the face before taking mode (settings uses face -> mode).
+                let mode = self.mode.lock().unwrap();
+                if idle && mode.accepting() && session.belongs_to(&mode.permit()) && self.running() && session.commit() {
+                    self.send(Ev::Typed(Typed::Line(l)));
+                } else { session.cancel(); }
+            }
             Wish::Press(Press::Menu) => self.menu(),
             Wish::Mend(x) => match x.cure() {
                 Some(Cure::Settings) => self.settings(self.accounts().page_about(x)),
@@ -534,7 +558,9 @@ pub fn start(guide: bool, early_local_test: bool) -> Result<()> {
             h => tray::leave(h),
         }
     });
+    let rustmote = crate::rustmote::Server::start(app.clone());
     let end = tray::serve(app.clone());
+    drop(rustmote);
     settings_window::close();
     app.quit();
     let _ = engine.join();

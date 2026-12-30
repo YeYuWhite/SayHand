@@ -1,7 +1,7 @@
 name: SayHand Windows integration preview
 on:
   push:
-    branches: [feat/ime-hotkey]
+    branches: [feat/rustmote-ptt]
   workflow_dispatch:
 permissions:
   contents: read
@@ -77,13 +77,15 @@ jobs:
         shell: pwsh
         run: |
           $env:SAYHAND_TEST_PYTHON_BRIDGE = '1'
-          $filters = @('type_box::', 'draft_hotkey_tests::', 'draft_preview::', 'draft_status_row_does_not_cover_native_edit', 'speech_preview_', 'early_local_', 'write_along::tests::', 'accounts::tests::', 'wire::tests::', 'legacy_', 'hearing::tests::', 'key::tests::', 'chatgpt::tests::', 'what_the_user_has_switched_off', 'service_tier_evidence_never_substitutes_configured_value', 'execution_mode_', 'input_hook::tests::')
+          $filters = @('type_box::', 'rustmote::tests::', 'draft_hotkey_tests::', 'draft_preview::', 'draft_status_row_does_not_cover_native_edit', 'speech_preview_', 'early_local_', 'write_along::tests::', 'accounts::tests::', 'wire::tests::', 'legacy_', 'hearing::tests::', 'key::tests::', 'chatgpt::tests::', 'what_the_user_has_switched_off', 'service_tier_evidence_never_substitutes_configured_value', 'execution_mode_', 'input_hook::tests::')
           foreach ($filter in $filters) {
             cargo test --locked -j 3 $filter -- --test-threads=2
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
       - name: Isolated native EDIT message smoke
         run: cargo test --locked -j 3 native_dedicated_draft_rewrite_focus_and_submit -- --ignored --test-threads=1
+      - name: Isolated remote draft EDIT message smoke
+        run: cargo test --locked -j 3 native_rustmote_remote_editor_messages -- --ignored --test-threads=1
       - name: Build GUI and CLI with explicitly selected session execution
         run: cargo build --locked -j 3
       - name: Isolated real CLI smoke (fake local ASR, no external model or input)

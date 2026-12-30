@@ -102,6 +102,7 @@ pub enum Wish {
     Mend(Trouble),
     /// This was typed.
     Line(String),
+    RemoteLine(String, std::sync::Arc<crate::rustmote::Session>),
 }
 
 // ---- what is shown ----
@@ -161,6 +162,7 @@ struct State {
     typing: Option<Room>,
     preview: Preview,
     dedicated: bool,
+    remote: Option<std::sync::Arc<crate::rustmote::Session>>,
     /// When the user stopped it, and what was to be seen then.
     stopped: Option<(Instant, Look)>,
     /// The user does not want to see it as long as nothing goes on.
@@ -184,7 +186,7 @@ impl State {
                 } else {
                     format!("{} · {}", t("草稿", "Draft"), phase.chars)
                 };
-                let note = if self.dedicated && !self.preview.focused() { format!("{} · {}", t("待聚焦", "Focus needed"), phase.chars) } else if self.dedicated { format!("{note} · Ctrl+↵") } else { note };
+                let note = if self.remote.is_some() { format!("{} · {}", if self.preview.remote_waiting() { t("等整理", "Settling") } else { t("正在说", "Speaking") }, phase.chars) } else if self.dedicated && !self.preview.focused() { format!("{} · {}", t("待聚焦", "Focus needed"), phase.chars) } else if self.dedicated { format!("{note} · Ctrl+↵") } else { note };
                 return Some(Look { typing: self.typing, note, mic: !self.dedicated && !f.typed_only && !f.mic, ..Look::ball(Pose::Rest) });
             }
             (_, Some((at, was))) if fresh(*at, PRESSED_FOR) => return Some(was.clone()),
@@ -869,6 +871,7 @@ enum Cmd {
     Hint(String),
     Pressed(Press),
     OpenDraft,
+    OpenRemote(std::sync::Arc<crate::rustmote::Session>),
     /// What the user types needs so much room, and what they have typed.
     Room(u64, Room),
     Draft(u64, DraftEvent),
@@ -938,6 +941,7 @@ impl Ball {
     }
 
     pub fn draft(&self) { let _ = self.0.send(Cmd::OpenDraft); }
+    pub fn remote_draft(&self, session: std::sync::Arc<crate::rustmote::Session>) -> bool { self.0.send(Cmd::OpenRemote(session)).is_ok() }
 
     /// Only while nothing goes on; it comes out whenever somebody is listened to.
     pub fn hide(&self, yes: bool) {
@@ -1002,7 +1006,7 @@ impl Stage {
     fn new(buttons: StopButton, own: Sender<Cmd>, wish: Box<dyn Fn(Wish)>) -> Result<Self> {
         let [x0, y0, x1, y1] = display((0, 0));
         let k = scaling((0, 0));
-        let state = State { face: Face::default(), engine: Engine::Off, note: None, hint: None, trouble: None, typing: None, preview: Preview::default(), dedicated: false, stopped: None, hidden: false };
+        let state = State { face: Face::default(), engine: Engine::Off, note: None, hint: None, trouble: None, typing: None, preview: Preview::default(), dedicated: false, remote: None, stopped: None, hidden: false };
         let d2 = D2::new()?;
         let layout = layout(&Look::ball(Pose::Rest), &d2, k);
         Ok(Self {
@@ -1138,8 +1142,13 @@ impl Stage {
                 }
             }
             Cmd::Hint(text) => self.state.hint = Some((text, now)),
-            Cmd::Pressed(Press::Ball) => self.type_now(false),
-            Cmd::OpenDraft => self.type_now(true),
+            Cmd::Pressed(Press::Ball) => { if !crate::rustmote::active() { self.type_now(false, None); } },
+            Cmd::OpenDraft => { if !crate::rustmote::active() { self.type_now(true, None); } },
+            Cmd::OpenRemote(session) => {
+                let f = &self.state.face;
+                if !session.pending() || self.state.typing.is_some() || self.state.engine != Engine::On || f.mic || f.hears || f.listens() || f.question.is_some() || f.bar.as_ref().is_some_and(|b| b.stop) { session.cancel(); }
+                else { self.type_now(true, Some(session)); }
+            }
             Cmd::Pressed(Press::Field) => {
                 if let Some(b) = &self.typing {
                     b.focus();
@@ -1188,12 +1197,13 @@ impl Stage {
             Cmd::Draft(id, event) => {
                 match self.state.preview.receive(id, event) {
                     Outcome::Ignore | Outcome::Update => {}
-                    Outcome::Close => self.stop_typing(),
+                    Outcome::Close => { let remote = self.state.remote.is_some(); self.stop_typing(); if remote { self.state.note = Some((t("语音草稿已取消", "Voice draft canceled").into(), now)); } },
                     Outcome::Submit(line) => {
+                        let remote = self.state.remote.take();
                         self.stop_typing();
                         self.state.note = Some((t("已提交", "Submitted").into(), now));
                         // The explicit Submitted event is the sole dispatch path for this field.
-                        (self.wish)(Wish::Line(line));
+                        if let Some(session) = remote { (self.wish)(Wish::RemoteLine(line, session)); } else { (self.wish)(Wish::Line(line)); }
                     }
                 }
             }
@@ -1201,7 +1211,7 @@ impl Stage {
         }
     }
 
-    fn type_now(&mut self, dedicated: bool) {
+    fn type_now(&mut self, dedicated: bool, remote: Option<std::sync::Arc<crate::rustmote::Session>>) {
         if let Some(b) = &self.typing {
             if dedicated { self.state.dedicated = true; b.dedicate(); } else { b.focus(); }
             return;
@@ -1215,6 +1225,7 @@ impl Stage {
         let sizes = Sizes { short: ((SHORT - WORDS - SIDE) * k) as i32, long: ((LONG.min(wide) - WORDS - SIDE) * k) as i32, rows: ROWS };
         let at = (self.screen[0] + self.screen[2] / 2 + ((WORDS - SHORT / 2.0) * k) as i32, self.screen[1] + ((TOP + 12.0) * k) as i32);
         self.state.dedicated = dedicated;
+        self.state.remote = remote.clone();
         let id = self.state.preview.start();
         let said = move |s| {
             // The observed field emits Submitted/Canceled separately. Ignore the legacy Line
@@ -1225,10 +1236,11 @@ impl Stage {
         };
         let own = self.own.clone();
         let drafts = move |event| { let _ = own.send(Cmd::Draft(id, event)); };
-        let opened = if dedicated { type_box::open_draft(at, sizes, FONT * k, t("语音输入法 · Ctrl+Enter 发送", "Voice IME · Ctrl+Enter"), said, drafts) } else { type_box::open_observed(at, sizes, FONT * k, hint, said, drafts) };
+        let opened = if let Some(session) = remote { type_box::open_remote(at, sizes, FONT * k, t("等待语音", "Voice draft"), said, drafts, session) } else if dedicated { type_box::open_draft(at, sizes, FONT * k, t("语音输入法 · Ctrl+Enter 发送", "Voice IME · Ctrl+Enter"), said, drafts) } else { type_box::open_observed(at, sizes, FONT * k, hint, said, drafts) };
         match opened {
             Ok((b, room)) => (self.typing, self.state.typing) = (Some(b), Some(room)),
             Err(e) => {
+                if let Some(session) = self.state.remote.take() { session.cancel(); }
                 self.state.preview.close();
                 self.state.told(Front::Note(format!("{e:#}")));
             }
@@ -1236,6 +1248,7 @@ impl Stage {
     }
 
     fn stop_typing(&mut self) {
+        if let Some(session) = self.state.remote.take() { session.cancel(); }
         self.state.preview.close();
         self.state.dedicated = false;
         (self.typing, self.state.typing) = (None, None);
@@ -1518,7 +1531,7 @@ mod tests {
     }
 
     fn state(face: Face) -> State {
-        State { face, engine: Engine::On, note: None, hint: None, trouble: None, typing: None, preview: Preview::default(), dedicated: false, stopped: None, hidden: false }
+        State { face, engine: Engine::On, note: None, hint: None, trouble: None, typing: None, preview: Preview::default(), dedicated: false, remote: None, stopped: None, hidden: false }
     }
 
     fn bar(text: &str, stop: bool, moves: bool) -> Option<Bar> {

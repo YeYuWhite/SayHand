@@ -39,3 +39,30 @@ The native message test is synthetic, not a claim of WeChat IME compatibility.
 快捷键冲突可修改 [hotkeys] draft，也可从托盘打开。
 此版本未验证微信输入法真实专有语音流程；CI 仅验证标准 Windows EDIT
 消息链，不需要下载新模型。草稿及相邻快照暂未改动的前缀都未确认、不上传。
+
+
+## RustMote push-to-talk via the dedicated voice IME draft
+
+An explicit local launcher must supply both processes with the same fresh
+64-character lowercase hexadecimal `SAYHAND_RUSTMOTE_KEY` and a port in
+`SAYHAND_RUSTMOTE_PORT` (e.g. 18770). Without **both** variables the listener
+is disabled. SayHand listens only on 127.0.0.1 and never prints the token.
+No audio or text is transmitted on this control connection.
+
+* `SAYHAND_PTT/1 <token> PING\n` → `PONG
+`: listener health only.
+* `SAYHAND_PTT/1 <token> BEGIN\n` → `READY <parent HWND decimal>\n` only with
+  a newly opened, focused app-owned EDIT and an idle runner; otherwise BUSY/REJECT.
+* RustMote triggers its own configured WeChat voice-input shortcut after
+  independently checking the foreground HWND. After physical release and its
+  normal tail buffer it sends END; SayHand acknowledges ACCEPTED and then waits
+  at least 1.5 s after END with 900 ms of unchanged text, no active composition,
+  and real foreground/EDIT focus. Only a nonempty whole final snapshot can be
+  submitted once. CANCEL, early EOF, timeout, lost focus, mode switch, or
+  empty draft cancel. The 6 s settle timeout never sends partial text. This timing is a heuristic, not a proprietary IME finalization signal.
+
+Ctrl+Alt+Space remains manual. This extension does not activate a microphone
+or provide a proprietary WeChat API. The native CI smoke uses synthetic
+standard Windows EDIT messages in an explicitly bound private test desktop,
+with test-only synthetic focus states (not actual input injection). Real
+WeChat polish timing and foreground behavior still need user acceptance.

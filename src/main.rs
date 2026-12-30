@@ -45,6 +45,7 @@ mod probe;
 mod prompts;
 mod proxy;
 mod replay;
+mod rustmote;
 mod services;
 mod settings_window;
 mod sim;
