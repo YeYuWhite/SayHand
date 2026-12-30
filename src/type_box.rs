@@ -551,7 +551,7 @@ mod tests {
             assert_ne!(name(actual), "Default");
             let h = HWND(field.window as *mut _);
             let e = FindWindowExW(Some(h), None, w!("EDIT"), None).unwrap();
-            let replace = |text: PCWSTR| { SendMessageW(e, WM_SETTEXT, None, Some(LPARAM(text.0 as isize))); };
+            let replace = |text: windows::core::PCWSTR| { SendMessageW(e, WM_SETTEXT, None, Some(LPARAM(text.0 as isize))); };
             let next_draft = |expected: &str| {
                 let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
                 loop {
