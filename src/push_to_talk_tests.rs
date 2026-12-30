@@ -106,6 +106,60 @@ async fn speech_preview_is_cleared_on_stop_and_does_not_dispatch() {
     assert!(r.a.task.heard.is_empty() && r.a.flights.is_empty() && r.presses().is_empty());
 }
 
+fn marker_segment(sequence:u64,text:&str,prefix:&str)->crate::write_along::CommittedSegment {
+    crate::write_along::CommittedSegment {item:"own-item".into(),sequence,text:text.into(),prefix:prefix.into()}
+}
+
+#[tokio::test]
+async fn early_local_marker_changes_native_bar_before_release_without_model_or_input() {
+    let mut r=held("early-local-marker",None);
+    r.a.opts.early_local_test=true;
+    r.a.off=false;
+    let id=r.press();
+    let a="显示测试标记，执行本句";
+    let b="清除测试标记，执行本句";
+    r.a.on(Ev::SpeechPreview(id,a.into()));
+    assert!(!r.a.early_marker_label().contains("●"));
+    r.a.on(Ev::SpeechSegment(id,marker_segment(1,a,a)));
+    assert!(r.a.key_is_down());
+    assert!(r.a.bar().unwrap().text.contains("●"));
+    assert!(r.a.task.heard.is_empty() && r.a.flights.is_empty() && r.presses().is_empty());
+    let both=format!("{a} {b}");
+    r.a.on(Ev::SpeechPreview(id,both.clone()));
+    r.a.on(Ev::SpeechSegment(id,marker_segment(2,b,&both)));
+    assert!(r.a.key_is_down());
+    assert!(r.a.bar().unwrap().text.contains("○"));
+    assert!(r.a.task.heard.is_empty() && r.a.flights.is_empty() && r.presses().is_empty());
+    r.written_down(id,Ok(&both));
+    assert!(r.a.task.heard.is_empty() && r.a.flights.is_empty() && r.presses().is_empty());
+    let events = r.written();
+    assert!(events.contains("early_local_final_no_replay"));
+    assert_eq!(events.matches("\"ev\":\"early_local_action\"").count(),2);
+}
+
+#[tokio::test]
+async fn early_local_disabled_stale_negated_and_post_release_events_do_not_change_marker() {
+    let a="显示测试标记，执行本句";
+    let mut r=held("early-local-disabled",None);
+    r.a.off=false;
+    let id=r.press();
+    r.a.on(Ev::SpeechSegment(id,marker_segment(1,a,a)));
+    assert!(r.a.early_marker_label().is_empty());
+    r.a.opts.early_local_test=true;
+    r.a.on(Ev::Guard(GuardEv::Stop));
+    r.a.on(Ev::SpeechSegment(id,marker_segment(1,a,a)));
+    assert!(!r.a.early_marker_label().contains("●"));
+    let id=r.press();
+    let neg="不要显示测试标记，执行本句";
+    r.a.on(Ev::SpeechSegment(id,marker_segment(1,neg,neg)));
+    r.a.on(Ev::SpeechSegment(id,marker_segment(2,a,&format!("{neg} {a}"))));
+    assert!(!r.a.early_marker_label().contains("●"));
+    r.a.on_talk(false);
+    r.a.on(Ev::SpeechSegment(id,marker_segment(1,a,a)));
+    assert!(!r.a.early_marker_label().contains("●"));
+    assert!(r.a.task.heard.is_empty() && r.a.flights.is_empty() && r.presses().is_empty());
+}
+
 /// The key goes down, the user talks for a while, and lets go: nothing of what is being done waits for that.
 #[tokio::test]
 async fn the_work_goes_on_while_the_user_talks_and_the_rest_waits_for_the_words() {

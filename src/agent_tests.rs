@@ -44,7 +44,7 @@ fn rig(name: &str) -> Rig {
     let store = Arc::new(FrameStore::default());
     store.push(flat(1920, 1080, 200));
     let ((jtx, jobs), (tx, _ev)) = (channel(), mpsc::unbounded_channel());
-    let opts = Opts { source: Source::Mic(String::new()), sim: None, execute: true, early_audio: false, once: None, autostart: false, mic: String::new(), touch: Default::default(), say: Default::default() };
+    let opts = Opts { source: Source::Mic(String::new()), sim: None, execute: true, early_audio: false, early_local_test: false, once: None, autostart: false, mic: String::new(), touch: Default::default(), say: Default::default() };
     let generation = Arc::new(AtomicU64::new(1));
     let ours = store.clone();
     let ink = Ink::unseen(move |areas| {

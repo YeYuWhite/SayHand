@@ -83,6 +83,7 @@ pub struct App {
     /// Into the work, while there is one.
     work: Mutex<Option<UnboundedSender<Ev>>>,
     mode: Mutex<execution_mode::Mode>,
+    early_local_test: bool,
     face: Mutex<Face>,
     /// The first account was connected just now, so the user is told how to begin, once the settings window is gone.
     fresh: AtomicBool,
@@ -123,6 +124,7 @@ impl App {
             "execution_mode": if mode.active() { "execute" } else { "demo" },
             "execution_requested": if mode.requested() { "execute" } else { "demo" },
             "execution_pending": mode.pending(),
+            "early_local_test": self.early_local_test,
         })
     }
 
@@ -350,7 +352,8 @@ async fn work(app: &Arc<App>, orders: &mut UnboundedReceiver<Order>) -> End {
         Ok(x) => x,
         Err(e) => return End::Failed(format!("{e:#}")),
     };
-    let (execute, args) = app.mode.lock().unwrap().begin(app.off.args());
+    let (execute, mut args) = app.mode.lock().unwrap().begin(app.off.args());
+    if app.early_local_test { args.rest.push("--early-local-test".into()); }
     let run = AssertUnwindSafe(crate::run(cfg, prompts, args, Some(app.clone()))).catch_unwind();
     tokio::pin!(run);
     let (mut again, mut at_once, mut tick) = (false, false, tokio::time::interval(Duration::from_millis(300)));
@@ -463,7 +466,7 @@ async fn engine(app: Arc<App>, mut orders: UnboundedReceiver<Order>) {
 }
 
 /// The whole program, until the user leaves it. `guide`: with the first steps, even if they have been done before.
-pub fn start(guide: bool) -> Result<()> {
+pub fn start(guide: bool, early_local_test: bool) -> Result<()> {
     // the handle is never closed, so the name is taken as long as we are there
     let only = unsafe { CreateMutexW(None, false, w!("Local\\SayHand")) }.context("CreateMutexW");
     if only.is_ok() && unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
@@ -485,6 +488,7 @@ pub fn start(guide: bool) -> Result<()> {
         orders,
         work: Mutex::default(),
         mode: Mutex::default(),
+        early_local_test,
         face: Mutex::default(),
         fresh: AtomicBool::new(false),
         read: Mutex::default(),

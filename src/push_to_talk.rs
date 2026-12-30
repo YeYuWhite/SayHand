@@ -3,6 +3,8 @@
 //! after a pause it is taken for what it is. That the key is still down says nothing about whether more is to come. Letting it go does: that was
 //! all, so nobody has to wait for a pause, and what had been decided without the last words is not begun any more.
 use super::*;
+use super::early_local::{Early, MarkerAction};
+use crate::write_along::CommittedSegment;
 use crate::transcriber::{self, Transcriber};
 use crate::console_input::Typed;
 use std::sync::atomic::AtomicBool;
@@ -45,6 +47,8 @@ pub(super) struct Talk {
     so_far: String,
     /// A revisable local display only. Never send this value to the model.
     preview: String,
+    early: Early,
+    marker_only: bool,
     /// When the last word of that was spoken.
     pub(super) ended: Instant,
     /// Somebody is speaking, or what they said is not written down yet.
@@ -214,7 +218,8 @@ impl Agent {
                 return;
             }
         }
-        let ((held, let_go), tx, so_far) = (oneshot::channel(), self.tx.clone(), self.tx.clone());
+        let ((held, let_go), tx, so_far, segments) = (oneshot::channel(), self.tx.clone(), self.tx.clone(), self.tx.clone());
+        let early_local_test = self.opts.early_local_test;
         let (source, ledger, log, by) = (self.opts.source.clone(), self.ledger.clone(), self.log.clone(), transcriber.clone());
         self.write_down(transcriber, Some(held), move |id| async move {
             let ((to, sound), over) = (mpsc::unbounded_channel(), Arc::new(AtomicBool::new(false)));
@@ -224,7 +229,10 @@ impl Agent {
             let words = async {
                 let Some(line) = by.along(&ledger) else { return open_mic::along(by.clone(), sound, over.clone(), ledger.clone(), log.clone(), (so_far, coming)).await };
                 // word by word, so whoever goes on speaking is heard anyway
-                let said = line.write(sound, move |words| so_far(SoFar { words, ended: Instant::now(), more: false })).await;
+                let segment: Option<Box<dyn Fn(CommittedSegment) + Send + Sync>> = early_local_test.then(|| {
+                    Box::new(move |segment| drop(segments.send(Ev::SpeechSegment(id, segment)))) as _
+                });
+                let said = line.write_segmented(sound, move |words| so_far(SoFar { words, ended: Instant::now(), more: false }), segment).await;
                 by.went_along(said.is_ok());
                 match said {
                     Ok(s) => {
@@ -300,7 +308,7 @@ impl Agent {
 
     pub(super) fn talk_begins(&mut self, typed: bool, held: Option<oneshot::Sender<()>>, words: Option<Result<String, String>>) -> u64 {
         let (id, now) = (self.next_id(), Instant::now());
-        self.talks.push_back(Talk { id, since: now, typed, held, open: false, words, so_far: String::new(), preview: String::new(), ended: now, more: false, passed: String::new(), stop: None });
+        self.talks.push_back(Talk { id, since: now, typed, held, open: false, words, so_far: String::new(), preview: String::new(), early: Early::new(self.generation.load(Ordering::SeqCst)), marker_only: false, ended: now, more: false, passed: String::new(), stop: None });
         id
     }
 
@@ -352,6 +360,40 @@ impl Agent {
 
     pub(super) fn speech_preview(&self) -> Option<&str> {
         self.talks.iter().rev().find(|t| !t.typed && t.words.is_none()).map(|t| t.preview.as_str()).filter(|p| !p.is_empty())
+    }
+
+    /// Explicit local marker experiments run only during an active, physical held-key
+    /// recording in an idle session. All other speech remains final-only.
+    pub(super) fn on_speech_segment(&mut self, id: u64, segment: CommittedSegment) {
+        if !self.opts.early_local_test { return; }
+        let idle = self.session.as_ref().is_some_and(|s| s.up)
+            && matches!(self.hearing, Hearing::Held(_)) && self.by_hand.is_none()
+            && self.confirm.is_none() && self.paused.is_none() && self.acting.is_none()
+            && self.flights.is_empty() && !self.task.engaged && !self.off;
+        let generation = self.generation.load(Ordering::SeqCst);
+        let Some(t) = self.talks.front_mut().filter(|t| t.id == id && !t.typed && t.held.is_some() && t.open && t.words.is_none()) else { return };
+        if !idle || t.early.generation != generation { t.early.block(); return; }
+        let Some(action) = t.early.consider(&segment) else { return; };
+        let ms = t.since.elapsed().as_millis() as u64;
+        let label = match action {
+            MarkerAction::Show => ui::t("● 提前测试标记已显示", "● Early-test marker shown"),
+            MarkerAction::Clear => ui::t("○ 提前测试标记已清除", "○ Early-test marker cleared"),
+        };
+        // This is the actual action: the app-owned visible marker is changed,
+        // and the recording bar renders that state before F8 is released.
+        // No LLM, screenshot, arbitrary OS process, mouse or keyboard event.
+        self.log.ev("early_local_action", json!({"id": id, "sequence": segment.sequence, "ms": ms, "marker": action == MarkerAction::Show, "kind": "owned_recording_bar"}));
+        say!("{label} ({ms} ms)");
+        ui::note(label);
+    }
+
+    pub(super) fn early_marker_label(&self) -> &'static str {
+        if !self.opts.early_local_test { return ""; }
+        match self.talks.front().and_then(|t| t.early.marker()) {
+            Some(true) => ui::t("● 提前标记   ", "● Early marker   "),
+            Some(false) => ui::t("○ 标记清除   ", "○ Marker cleared   "),
+            None => ui::t("提前标记测试   ", "Early-marker test   "),
+        }
     }
 
     /// The key is held, and this much is written down.
@@ -546,11 +588,24 @@ impl Agent {
     }
 
     pub(super) fn on_written(&mut self, id: u64, words: Result<String, String>, left: Unwritten) {
-        if left.is_some() {
-            self.unwritten = left;
-        }
-        // stopped in the meantime
+        // A canceled recording must not revive its audio or committed markers.
         let Some(t) = self.talks.iter_mut().find(|t| t.id == id) else { return };
+        let had_early = t.early.did_any();
+        if had_early { self.unwritten = None; }
+        else if left.is_some() { self.unwritten = left; }
+        let words = if self.opts.early_local_test && !t.typed {
+            match words {
+                Ok(words) => match t.early.final_remainder(&words) {
+                    Some(tail) => {
+                        t.marker_only = had_early && tail.is_empty();
+                        Ok(tail.to_string())
+                    }
+                    None => Err(ui::t("提前标记未能与最终转写核对，未向模型提交；请重新发出普通指令",
+                            "Early marker could not be reconciled with the final transcript. Nothing was sent to the model; please speak a new command.").into()),
+                },
+                Err(why) => Err(why),
+            }
+        } else { words };
         (t.held, t.words) = (None, Some(words));
         self.pass_on();
     }
@@ -580,6 +635,10 @@ impl Agent {
     fn pass_on(&mut self) {
         while let Some(t) = self.talks.pop_front_if(|t| t.held.is_none() && t.words.is_some()) {
             match t.words {
+                Some(Ok(_)) if t.marker_only => {
+                    self.log.ev("early_local_final_no_replay", json!({"id": t.id}));
+                    say!("提前测试已完成，未将测试标记提交模型");
+                }
                 Some(Ok(words)) => {
                     say!("{}：{words}", if t.typed { "输入" } else { "语音" });
                     self.on_said(&words, t.since, &t.passed);

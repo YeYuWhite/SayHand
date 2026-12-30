@@ -33,7 +33,66 @@ type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 struct Order {
     sound: mpsc::UnboundedReceiver<Vec<i16>>,
     so_far: Box<dyn Fn(String) + Send + Sync>,
+    segment: Option<Box<dyn Fn(CommittedSegment) + Send + Sync>>,
     done: oneshot::Sender<Result<Said>>,
+}
+
+/// A complete segment from our explicitly configured local streaming recognizer.
+/// This is speech data, not permission to execute a task.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommittedSegment {
+    pub item: String,
+    pub sequence: u64,
+    pub text: String,
+    pub prefix: String,
+}
+
+const LOCAL_SEGMENT: &str = "sayhand.input_audio_transcription.segment.completed";
+
+fn local_segment_source(line: &Open) -> bool {
+    line.way == Way::Line && line.model == "local-streaming-asr"
+        && reqwest::Url::parse(&line.address).is_ok_and(|u|
+            u.scheme() == "ws" && u.host_str() == Some("127.0.0.1")
+            && u.username().is_empty() && u.password().is_none()
+            && matches!(u.path(), "/realtime" | "/v1/realtime"))
+}
+
+/// Enforce monotonic segment order and exact cumulative prefix; bad sequences fail closed.
+#[derive(Default)]
+struct SegmentTrack {
+    last: Option<CommittedSegment>,
+    broken: bool,
+}
+impl SegmentTrack {
+    fn accept(&mut self, e: &Value, preview_item: Option<&str>, words: &str) -> Option<CommittedSegment> {
+        if self.broken { return None; }
+        let made = (|| {
+            if e["committed"].as_bool() != Some(true) { return None; }
+            let item = e["item_id"].as_str()?;
+            let sequence = e["sequence"].as_u64()?;
+            let text = e["text"].as_str()?;
+            let prefix = e["prefix"].as_str()?;
+            if item.is_empty() || item.len() > 128 || Some(item) != preview_item || text.trim() != text
+                || text.is_empty() || text.len() > 4096 || prefix.len() > 16384
+                || text.chars().any(char::is_control) || prefix.chars().any(char::is_control) {
+                return None;
+            }
+            Some(CommittedSegment { item: item.into(), sequence, text: text.into(), prefix: prefix.into() })
+        })();
+        let Some(made) = made else { self.broken = true; return None };
+        if self.last.as_ref() == Some(&made) { return None; }
+        let ordered = match &self.last {
+            None => made.sequence == 1 && made.prefix == made.text,
+            Some(last) => last.sequence.checked_add(1) == Some(made.sequence)
+                && last.item == made.item && made.prefix == format!("{} {}", last.prefix, made.text),
+        };
+        if !ordered || made.prefix != words {
+            self.broken = true;
+            return None;
+        }
+        self.last = Some(made.clone());
+        Some(made)
+    }
 }
 
 /// What was said, and what is worth knowing about how it was written down.
@@ -80,8 +139,16 @@ impl Along {
 
     /// `sound` ends when the key is let go. `so_far` gets all the words up to here whenever there are new ones.
     pub async fn write(&self, sound: mpsc::UnboundedReceiver<Vec<i16>>, so_far: impl Fn(String) + Send + Sync + 'static) -> Result<Said> {
+        self.write_segmented(sound, so_far, None).await
+    }
+
+    /// The optional callback sees only validated local acoustic endpoints. Other providers
+    /// and the retry connection cannot emit early commands.
+    pub async fn write_segmented(&self, sound: mpsc::UnboundedReceiver<Vec<i16>>,
+        so_far: impl Fn(String) + Send + Sync + 'static,
+        segment: Option<Box<dyn Fn(CommittedSegment) + Send + Sync>>) -> Result<Said> {
         let (done, said) = oneshot::channel();
-        let _ = self.orders.send(Some(Order { sound, so_far: Box::new(so_far), done }));
+        let _ = self.orders.send(Some(Order { sound, so_far: Box::new(so_far), segment, done }));
         said.await.context("转写已停止")?
     }
 }
@@ -114,7 +181,7 @@ impl Worker {
                 }
             };
             last = Some(Instant::now());
-            let Some(Order { mut sound, so_far, mut done }) = order else {
+            let Some(Order { mut sound, so_far, segment, mut done }) = order else {
                 if line.is_none() {
                     line = self.connect().await.ok();
                 }
@@ -123,14 +190,14 @@ impl Worker {
             let (mut heard, mut seconds, kept) = (vec![], 0.0, line.is_some());
             let said = tokio::select! {
                 r = async {
-                    let r = self.serve(&mut line, &mut sound, &mut heard, &mut seconds, &so_far).await;
+                    let r = self.serve(&mut line, &mut sound, &mut heard, &mut seconds, &so_far, segment.as_deref()).await;
                     if r.is_ok() || !kept {
                         return r;
                     }
                     // it had been there for a while, and may have been dead all the time
                     line = None;
                     so_far(String::new());
-                    self.serve(&mut line, &mut sound, &mut heard, &mut seconds, &so_far).await
+                    self.serve(&mut line, &mut sound, &mut heard, &mut seconds, &so_far, None).await
                 } => Some(r),
                 // stopped in the meantime
                 _ = done.closed() => None,
@@ -160,7 +227,8 @@ impl Worker {
     }
 
     /// `heard`: all of it so far, for the case that it has to be told once more over another connection. `seconds`: what has to be paid for.
-    async fn serve(&self, line: &mut Option<Socket>, sound: &mut mpsc::UnboundedReceiver<Vec<i16>>, heard: &mut Vec<i16>, seconds: &mut f64, so_far: &(dyn Fn(String) + Send + Sync)) -> Result<Said> {
+    async fn serve(&self, line: &mut Option<Socket>, sound: &mut mpsc::UnboundedReceiver<Vec<i16>>, heard: &mut Vec<i16>, seconds: &mut f64, so_far: &(dyn Fn(String) + Send + Sync),
+        segment: Option<&(dyn Fn(CommittedSegment) + Send + Sync)>) -> Result<Said> {
         if line.is_none() {
             *line = Some(self.connect().await?);
         }
@@ -169,6 +237,16 @@ impl Worker {
         let before = *seconds;
         let (mut words, mut item, mut slower) = (String::new(), None, Slower::to(self.line.rate()));
         let (mut preview_item, mut preview_revision): (Option<String>, u64) = (None, 0);
+        let mut segments = SegmentTrack::default();
+        let segment = segment.filter(|_| local_segment_source(&self.line));
+        // Explicit negotiation is local-only and before any audio. The normal
+        // client (including the retry connection) never resets the decoder at
+        // endpoints or receives completed-segment events.
+        if segment.is_some() {
+            let mut more = self.more.clone();
+            more["sayhand_segment_endpoints"] = json!(true);
+            ws.send(Message::text(self.line.opening(more).to_string())).await?;
+        }
         loop {
             // nothing leaves this computer before somebody has said something
             if told == 0 && heard.len() > SILENCE && !speaks(heard) {
@@ -213,6 +291,16 @@ impl Worker {
                             preview_revision = revision;
                             words = text.into();
                             so_far(words.clone());
+                        }
+                    }
+                }
+                continue;
+            }
+            if e["type"] == LOCAL_SEGMENT {
+                if ended.is_none() && open {
+                    if let Some(callback) = segment {
+                        if let Some(completed) = segments.accept(&e, preview_item.as_deref(), &words) {
+                            callback(completed);
                         }
                     }
                 }
@@ -393,6 +481,73 @@ mod tests {
         input.unwrap();
         assert_eq!(said.text, "open the app");
         assert_eq!(said.before.as_deref(), Some("open app"));
+    }
+
+    #[test]
+    fn early_local_segments_reject_wrong_source_duplicates_and_rewrites() {
+        let local = |address: &str, model: &str| Open { way: Way::Line, address: address.into(), model: model.into() };
+        assert!(local_segment_source(&local("ws://127.0.0.1:18769/v1/realtime", "local-streaming-asr")));
+        assert!(!local_segment_source(&local("ws://example.invalid/v1/realtime", "local-streaming-asr")));
+        assert!(!local_segment_source(&local("ws://127.0.0.1:18769/v1/realtime", "other")));
+        let mut track = SegmentTrack::default();
+        let event = |n, t, p| json!({"committed":true,"item_id":"i","sequence":n,"text":t,"prefix":p});
+        let first = event(1,"a","a");
+        assert_eq!(track.accept(&first, Some("i"), "a").unwrap().text,"a");
+        assert!(track.accept(&first,Some("i"),"a").is_none());
+        assert!(track.accept(&event(2,"b","changed b"),Some("i"),"changed b").is_none());
+        assert!(track.accept(&event(2,"b","a b"),Some("i"),"a b").is_none(), "permanently blocked after rewrite");
+        let mut track = SegmentTrack::default();
+        assert!(track.accept(&event(1,"a","a"),Some("wrong"),"a").is_none());
+    }
+
+    #[tokio::test]
+    async fn early_local_python_bridge_commits_segments_before_release() {
+        if std::env::var_os("SAYHAND_TEST_PYTHON_BRIDGE").is_none() {
+            eprintln!("SKIP cross-language test: set SAYHAND_TEST_PYTHON_BRIDGE=1");
+            return;
+        }
+        use std::{io::{BufRead, BufReader}, process::{Child, Command, Stdio}};
+        struct Bridge(Child);
+        impl Drop for Bridge { fn drop(&mut self) { let _ = self.0.kill(); let _ = self.0.wait(); } }
+        let mut bridge = Bridge(Command::new("python").args(["-u", "tools/local_stream_asr/serve_test.py", "--endpoint"])
+            .stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().expect("start local endpoint bridge"));
+        let mut reader = BufReader::new(bridge.0.stdout.take().unwrap());
+        let mut address = String::new();
+        reader.read_line(&mut address).unwrap();
+        let port = address.trim().parse::<u16>().expect("loopback port");
+        let url = format!("http://127.0.0.1:{port}/v1");
+        let mut d = desk("python-segment", &url);
+        d.along = Along::new(Transcribe { streaming_model:"local-streaming-asr".into(), ..to(Api::OpenAi,&url) },
+            Key::fake("secret-key"), d.ledger.clone());
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (p_tx,mut p_rx)=mpsc::unbounded_channel();
+        let (s_tx,mut s_rx)=mpsc::unbounded_channel();
+        let done = d.along.write_segmented(rx, move |p| { let _=p_tx.send(p); },
+            Some(Box::new(move |s| { let _=s_tx.send(s); })));
+        let input = async {
+            let a = "显示测试标记，执行本句";
+            let b = "清除测试标记，执行本句";
+            tx.send(speech(0.5)).unwrap();
+            assert_eq!(p_rx.recv().await.unwrap(),"显示测试");
+            assert!(s_rx.try_recv().is_err());
+            tx.send(speech(0.5)).unwrap();
+            assert_eq!(p_rx.recv().await.unwrap(),a);
+            let first=s_rx.recv().await.unwrap();
+            assert_eq!((first.sequence,first.text.as_str()),(1,a));
+            // Both native callbacks must occur while the audio sender is still held open.
+            tx.send(speech(0.5)).unwrap();
+            assert_eq!(p_rx.recv().await.unwrap(),format!("{a} 清除测试"));
+            assert!(s_rx.try_recv().is_err());
+            tx.send(speech(0.5)).unwrap();
+            let both=format!("{a} {b}");
+            assert_eq!(p_rx.recv().await.unwrap(),both);
+            let second=s_rx.recv().await.unwrap();
+            assert_eq!((second.sequence,second.prefix),(2,both.clone()));
+            drop(tx);
+            both
+        };
+        let (said,both)=tokio::time::timeout(Duration::from_secs(25),async {tokio::join!(done,input)}).await.expect("bounded local endpoint test");
+        assert_eq!(said.unwrap().text,both);
     }
 
     #[tokio::test]

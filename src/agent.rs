@@ -31,6 +31,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::AbortHandle;
 
+#[path = "early_local.rs"]
+mod early_local;
 #[path = "push_to_talk.rs"]
 mod push_to_talk;
 pub use push_to_talk::Hearing;
@@ -207,6 +209,7 @@ pub enum Ev {
     /// What has been said so far; the key is still held.
     SoFar(u64, SoFar),
     SpeechPreview(u64, String),
+    SpeechSegment(u64, crate::write_along::CommittedSegment),
     /// Whether somebody is speaking while the key is held, or what they said is not written down yet.
     Speaks(u64, bool),
     /// Whether so many bytes of that are enough to begin with.
@@ -921,6 +924,8 @@ pub struct Opts {
     pub execute: bool,
     /// Play the wav while the session is still connecting, as a real microphone would.
     pub early_audio: bool,
+    /// Per-process opt-in. Only the local, reversible recording-bar experiment.
+    pub early_local_test: bool,
     /// Leave after the wav ended and everything is quiet, or after this long.
     pub once: Option<Duration>,
     pub autostart: bool,
@@ -1330,6 +1335,7 @@ impl Agent {
             Ev::Written(id, words, left) => self.on_written(id, words, left),
             Ev::SoFar(id, s) => self.on_so_far(id, s),
             Ev::SpeechPreview(id, words) => self.on_speech_preview(id, words),
+            Ev::SpeechSegment(id, segment) => self.on_speech_segment(id, segment),
             Ev::Speaks(id, more) => self.on_speaks(id, more),
             Ev::Clear(id, len, clear) => self.on_clear(id, len, clear),
             Ev::Meant(m) => self.on_meant(m),
@@ -1358,7 +1364,8 @@ impl Agent {
         if self.whole() {
             if let Some(preview) = self.speech_preview() {
                 let label = if self.key_is_down() { ui::t("预览（松开提交）", "Preview (release to submit)") } else { ui::t("正在确认最终转写", "Finalizing transcript") };
-                return Some(self.at_the_top(&format!("{label}  {}", ui::tail(preview, 44)), true, false));
+                let marker = self.early_marker_label();
+                return Some(self.at_the_top(&format!("{marker}{label}  {}", ui::tail(preview, 44)), true, false));
             }
         }
         let text = match &self.name {
@@ -4118,6 +4125,7 @@ impl Agent {
             GuardEv::Again => self.try_again(),
             GuardEv::Stop => {
                 self.talks.clear();
+                if self.opts.early_local_test { self.unwritten = None; }
                 self.stop_task(HOTKEY_STOP);
                 self.ink.post(Cmd::Erase { which: annotate::Which::All });
                 self.deaf_until = Instant::now() + DEAF;
@@ -4125,6 +4133,7 @@ impl Agent {
             }
             GuardEv::Halt => {
                 self.talks.clear();
+                if self.opts.early_local_test { self.unwritten = None; }
                 self.stop_task(PRESSED_STOP);
                 // the end of a sentence that was still on its way does not start anything again
                 self.deaf_until = Instant::now() + DEAF;

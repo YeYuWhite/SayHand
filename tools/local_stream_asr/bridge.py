@@ -24,6 +24,7 @@ from aiohttp import web, WSMsgType
 MODEL = "local-streaming-asr"
 PREVIEW = "sayhand.input_audio_transcription.preview"
 COMPLETE = "conversation.item.input_audio_transcription.completed"
+SEGMENT = "sayhand.input_audio_transcription.segment.completed"
 MAX_SECONDS = 60
 MAX_BYTES = 48_000 * 2 * MAX_SECONDS
 DEFAULT_RATE = 24_000
@@ -64,6 +65,7 @@ class Session:
         self.factory = factory
         self.rate = DEFAULT_RATE
         self.configured = False
+        self.allow_segments = False
         self.reset()
 
     def reset(self):
@@ -71,6 +73,7 @@ class Session:
         self.item_id = uuid.uuid4().hex
         self.bytes_received = 0
         self.preview = StablePreview()
+        self.segments: list[str] = []
 
     def update(self, event: dict) -> list[dict]:
         kind = event.get("type")
@@ -81,6 +84,10 @@ class Session:
             rate = fmt.get("rate", DEFAULT_RATE)
             if fmt.get("type", "audio/pcm") != "audio/pcm" or rate not in (8000,16000,22050,24000,32000,44100,48000):
                 raise ValueError("Expected mono signed 16-bit PCM")
+            transcription = event.get("session", {}).get("audio", {}).get("input", {}).get("transcription", {})
+            # Normal/older clients never request segmentation, so their decoder
+            # context and final recognition behavior remain unchanged.
+            self.allow_segments = isinstance(transcription, dict) and transcription.get("sayhand_segment_endpoints") is True
             self.rate = rate
             self.configured = True
             return [{"type": "session.updated"}]
@@ -98,14 +105,27 @@ class Session:
             if not pcm:
                 return []
             self.bytes_received += len(pcm)
-            part = self.preview.observe(self.recognizer.accept(pcm, self.rate))
-            # Never translate speculative text into the stock client's actionable delta.
-            if part is None:
-                return []
-            return [{"type": PREVIEW, "item_id": self.item_id, **part}]
+            current = self.recognizer.accept(pcm, self.rate).strip()
+            # A decoder endpoint is an ASR boundary, not permission to execute.
+            # Only the local client's separately opted-in exact grammar can consume it.
+            endpoint = getattr(self.recognizer, "endpoint", None)
+            done = endpoint() if self.allow_segments and endpoint else None
+            if done:
+                self.segments.append(done.strip())
+                current = ""
+            # Every preview remains a complete, revisable snapshot of this recording.
+            cumulative = " ".join(self.segments + ([current] if current else []))
+            part = self.preview.observe(cumulative)
+            events = [] if part is None else [{"type": PREVIEW, "item_id": self.item_id, **part}]
+            if done:
+                events.append({"type": SEGMENT, "item_id": self.item_id,
+                               "sequence": len(self.segments), "text": self.segments[-1],
+                               "prefix": " ".join(self.segments), "committed": True})
+            return events
         if kind == "input_audio_buffer.commit":
             item = self.item_id
-            final = self.recognizer.finish().strip() if self.bytes_received else ""
+            remainder = self.recognizer.finish().strip() if self.bytes_received else ""
+            final = " ".join(self.segments + ([remainder] if remainder else []))
             self.reset()
             return [{"type": "input_audio_buffer.committed", "item_id": item},
                     {"type": COMPLETE, "item_id": item, "transcript": final}]
@@ -124,7 +144,11 @@ class SherpaFactory:
         self.recognizer = sherpa_onnx.OnlineRecognizer.from_transducer(
             tokens=str(tokens), encoder=str(encoder), decoder=str(decoder), joiner=str(joiner),
             num_threads=2, sample_rate=16000, feature_dim=80,
-            enable_endpoint_detection=False, decoding_method="greedy_search", provider="cpu")
+            # Disable forced-duration endpoint within our 60s recording cap;
+            # only decoder trailing-silence rules can end a segment early.
+            enable_endpoint_detection=True, rule1_min_trailing_silence=2.4,
+            rule2_min_trailing_silence=1.2, rule3_min_utterance_length=120.0,
+            decoding_method="greedy_search", provider="cpu")
 
     def __call__(self) -> Recognizer:
         return SherpaStream(self.recognizer)
@@ -144,6 +168,15 @@ class SherpaStream:
         samples = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768
         self.s.accept_waveform(sample_rate, samples)
         return self._decode()
+
+    def endpoint(self) -> str | None:
+        if not self.r.is_endpoint(self.s):
+            return None
+        text = self.r.get_result(self.s).strip()
+        if not text:
+            return None
+        self.r.reset(self.s)
+        return text
 
     def finish(self) -> str:
         import numpy as np

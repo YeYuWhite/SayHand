@@ -1,7 +1,7 @@
 name: SayHand Windows integration preview
 on:
   push:
-    branches: [feat/v0.3.0-integration]
+    branches: [feat/local-early-safe]
   workflow_dispatch:
 permissions:
   contents: read
@@ -77,13 +77,36 @@ jobs:
         shell: pwsh
         run: |
           $env:SAYHAND_TEST_PYTHON_BRIDGE = '1'
-          $filters = @('type_box::', 'draft_preview::', 'draft_status_row_does_not_cover_native_edit', 'speech_preview_', 'write_along::tests::', 'accounts::tests::', 'wire::tests::', 'legacy_', 'hearing::tests::', 'key::tests::', 'chatgpt::tests::', 'what_the_user_has_switched_off', 'service_tier_evidence_never_substitutes_configured_value', 'execution_mode_', 'input_hook::tests::')
+          $filters = @('type_box::', 'draft_preview::', 'draft_status_row_does_not_cover_native_edit', 'speech_preview_', 'early_local_', 'write_along::tests::', 'accounts::tests::', 'wire::tests::', 'legacy_', 'hearing::tests::', 'key::tests::', 'chatgpt::tests::', 'what_the_user_has_switched_off', 'service_tier_evidence_never_substitutes_configured_value', 'execution_mode_', 'input_hook::tests::')
           foreach ($filter in $filters) {
             cargo test --locked -j 3 $filter -- --test-threads=2
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
       - name: Build GUI and CLI with explicitly selected session execution
         run: cargo build --locked -j 3
+      - name: Isolated real CLI smoke (fake local ASR, no external model or input)
+        shell: pwsh
+        run: |
+          $env:SAYHAND_LOCAL_STREAM_KEY = "secret-key"
+          $out = Join-Path $env:RUNNER_TEMP "sayhand-marker-port.txt"
+          $err = Join-Path $env:RUNNER_TEMP "sayhand-marker-err.txt"
+          $server = Start-Process python -ArgumentList "-u", "tools/local_stream_asr/serve_test.py", "--endpoint" -PassThru -WindowStyle Hidden -RedirectStandardOutput $out -RedirectStandardError $err
+          try {
+            $port = $null
+            for ($n=0; $n -lt 100; $n++) {
+              if (Test-Path $out) {
+                $port = Get-Content $out -ErrorAction SilentlyContinue | Select-Object -First 1
+                if ($port -match '^\d+$') { break }
+              }
+              if ($server.HasExited) { throw "Local fake ASR exited" }
+              Start-Sleep -Milliseconds 100
+            }
+            if ($port -notmatch '^\d+$') { throw "Local fake ASR did not announce a port" }
+            python tools/local_stream_asr/early_marker_bench.py --cli target/debug/terminal.exe --port $port --fake-ci-tone --expect show-clear --seconds 12
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            if (!$server.HasExited) { Stop-Process -Id $server.Id -ErrorAction SilentlyContinue }
+          }
       - name: Package portable preview (no settings or credentials)
         shell: pwsh
         run: |

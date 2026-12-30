@@ -84,6 +84,7 @@ const HELP: &str = concat!(env!("CARGO_PKG_NAME"), " ", env!("CARGO_PKG_VERSION"
   check            检查设置、key、麦克风和显示器，不联网
   speed <名称>     GPT 的速度：fast 快速，请求带 fast 模式 | normal 普通，单价是快速的一半
   guide            打开程序，再走一遍第一次使用时的引导
+  early-test       打开独立提前标记测试（仅程序内，默认关闭）
   restore          恢复默认设置和提示词，当前文件移到 backup-<时间>/
   prompt           输出发给模型的提示词和工具定义
   mic              测量各麦克风的音量，不保存、不联网
@@ -100,6 +101,7 @@ run 的选项：
   --execute            执行鼠标键盘操作
   --start              启动后立即开始会话
   --mic <名称>         麦克风名称的一部分
+  --early-local-test  本地语音端点提前标记测试（不提前操作桌面）
 
 测试选项（不能与 --execute 同用）：
   --sim <文件>         用模拟桌面代替真实屏幕，如 testdata/sim/sim.json
@@ -399,11 +401,40 @@ fn mic(cfg: &config::Config) -> Result<()> {
     Ok(())
 }
 
+/// The synthetic early-marker executable test must never consult Safe, a
+/// user registry key, .env, a subscription, or an external endpoint. It is
+/// allowed only with both the blank simulation and a local WAV, and only the
+/// two explicit isolated benchmark variables supplied by its launcher.
+fn isolated_early_bench(cfg: &config::Config) -> Result<(Auth, Hearing)> {
+    let local = |url: &str| reqwest::Url::parse(url).is_ok_and(|u|
+        u.scheme() == "http" && u.host_str() == Some("127.0.0.1")
+        && u.username().is_empty() && u.password().is_none() && u.port().is_some()
+        && u.path().trim_end_matches('/') == "/v1" && u.query().is_none() && u.fragment().is_none());
+    let work = &cfg.provider;
+    let speech = cfg.transcriber().map_err(anyhow::Error::msg)?.context("isolated benchmark needs local speech")?;
+    if work.api != config::Api::OpenAi || work.auth != config::AuthMode::ApiKey
+        || work.model != "local-test-inert" || work.key_env != "SAYHAND_ISOLATED_MODEL_TEST_KEY"
+        || !local(&work.url) || speech.api != config::Api::OpenAi
+        || speech.model != "local-streaming-asr" || speech.streaming_model != "local-streaming-asr"
+        || speech.key_env != "SAYHAND_ISOLATED_ASR_TEST_KEY" || !local(&speech.url)
+        || !cfg.whole() || cfg.duplex().is_some() || cfg.hears_all() {
+        bail!("隔离的提前标记 WAV 测试只允许内部合成设置与 127.0.0.1 地址");
+    }
+    let from_env = |name: &str| {
+        let value = std::env::var(name).with_context(|| format!("缺少隔离测试环境变量 {name}"))?;
+        key::Key::from(name, &value)
+    };
+    let auth = Auth::Key(from_env(&work.key_env)?);
+    let key = from_env(&speech.key_env)?;
+    Ok((auth, Hearing::Held(Some(Arc::new(transcriber::Transcriber::new(speech, key)?)))))
+}
+
 /// `face`: the interface, if this runs behind it. Otherwise the terminal is all there is.
 async fn run(mut cfg: config::Config, prompts: prompts::Prompts, mut args: Args, face: Option<Arc<app::App>>) -> Result<()> {
     let execute = args.flag("--execute");
     let (wav, sim_file, state) = (args.value("--wav")?, args.value("--sim")?, args.value("--state")?);
     let early_audio = args.flag("--early-audio");
+    let early_local_test = args.flag("--early-local-test");
     if let Some(m) = args.value("--mic")? {
         cfg.audio.microphone = m;
     }
@@ -443,7 +474,11 @@ async fn run(mut cfg: config::Config, prompts: prompts::Prompts, mut args: Args,
 
     let dir = PathBuf::from(&cfg.log.dir);
     let log = log::Log::start(&cfg.log)?;
-    let auth = authorize(&cfg).await?;
+    let early_bench = early_local_test && wav.is_some() && sim_file.is_some();
+    let (auth, isolated_hearing) = if early_bench {
+        let (auth, hearing) = isolated_early_bench(&cfg)?;
+        (auth, Some(hearing))
+    } else { (authorize(&cfg).await?, None) };
     let testing = wav.is_some() || sim_file.is_some();
     let ledger = ledger::Ledger::open(&dir.join("costs.jsonl"), if testing { cfg.budget.for_tests() } else { cfg.budget.clone() }, cfg.provider.price.clone())?.on_plan(auth.plan().is_some());
     let http = vision::client()?;
@@ -456,7 +491,10 @@ async fn run(mut cfg: config::Config, prompts: prompts::Prompts, mut args: Args,
             cfg.provider.small_height = 0;
         }
     }
-    let mut hearing = hearing(&cfg, &http).await?;
+    let mut hearing = match isolated_hearing {
+        Some(hearing) => hearing,
+        None => hearing(&cfg, &http).await?,
+    };
     if let Hearing::Always { live, .. } = &mut hearing && cfg.live.open_apps {
         let names = if sim_file.is_some() { Ok(sim::PROGRAMS.map(String::from).to_vec()) } else { start_menu::programs() };
         match names {
@@ -619,7 +657,7 @@ async fn run(mut cfg: config::Config, prompts: prompts::Prompts, mut args: Args,
     }
     let front = sim.clone();
     let pages = frame_history::Pages::start(store.clone(), move || front.as_ref().map_or_else(input::real_front_title, |s| s.state()));
-    let opts = Opts { source, sim, execute, early_audio, once, autostart, mic, touch, say };
+    let opts = Opts { source, sim, execute, early_audio, early_local_test, once, autostart, mic, touch, say };
     let typing = tx.clone();
     let _terminal = (whole && face.is_none()).then(|| console_input::start(move |t| drop(typing.send(Ev::Typed(t)))));
     if let Some(a) = &face {
@@ -640,9 +678,11 @@ fn main() -> Result<()> {
     let args = Args { rest: std::env::args().skip(1).collect() };
     let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     let guide = args.rest == ["guide"];
-    if guide || args.rest.is_empty() {
-        // nobody would see it anywhere else
-        return app::start(guide).inspect_err(|e| settings_window::complain(&format!("{e:#}")));
+    let early_local_test = args.rest == ["early-test"];
+    if guide || early_local_test || args.rest.is_empty() {
+        // Nobody would see it anywhere else. Early marker testing is opt-in
+        // for this process only, never persisted to the user's settings.
+        return app::start(guide, early_local_test).inspect_err(|e| settings_window::complain(&format!("{e:#}")));
     }
     use_terminal();
     tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(command(args))
