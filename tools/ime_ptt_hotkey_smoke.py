@@ -126,7 +126,7 @@ def main() -> None:
         pressed = False
         assert spin_until(lambda: key_state(VK_F24) >= 0), "F24 down remained set"
         release_ms = (time.perf_counter() - start) * 1000
-        print(f"PASS: F24 injected→WM_HOTKEY {hotkey_ms:.1f} ms; key-up→high-bit clear {release_ms:.1f} ms (CI only)")
+        print(f"PASS: F24 injected -> WM_HOTKEY {hotkey_ms:.1f} ms; key-up -> high-bit clear {release_ms:.1f} ms (CI only)")
     finally:
         if pressed or key_state(VK_F24) < 0:
             inject(up=True)
