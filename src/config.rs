@@ -908,7 +908,6 @@ pub fn migrate_legacy_settings(text: &str) -> Result<Option<String>, String> {
     let fields = ["endpoint", "websocket", "max_output_tokens", "key_header"];
     let legacy = old_model.is_some_and(|m| m.contains_key("custom_provider"))
         || old_providers.is_some_and(|p| p.values().any(|v| v.as_table().is_some_and(|t| fields.iter().any(|f| t.contains_key(*f)))));
-    if !legacy { return Ok(None); }
     let string = |v: Option<&Value>| v.and_then(Value::as_str).unwrap_or_default().to_string();
     let selected = old_model.map_or(OPENAI.into(), |m| {
         let n = string(m.get("provider"));
@@ -916,6 +915,13 @@ pub fn migrate_legacy_settings(text: &str) -> Result<Option<String>, String> {
     });
     let profiles = old_providers.cloned().unwrap_or_default();
     let active = profiles.iter().find(|(n, _)| selected.eq_ignore_ascii_case(n)).and_then(|(_, v)| v.as_table()).cloned().unwrap_or_default();
+    let old_live = string(active.get("live"));
+    let old_transcribe = active.get("transcribe").and_then(Value::as_str).map(str::trim);
+    // The fork's two explicit speech choices also occur on built-in providers,
+    // with no named work profile or other fork-only settings.
+    let old_speech_choice = !doc.get("hear").and_then(Value::as_table).is_some_and(|h| h.contains_key("by"))
+        && (old_live.trim().eq_ignore_ascii_case("transcribe") || (old_live.trim().is_empty() && old_transcribe == Some("")));
+    if !legacy && !old_speech_choice { return Ok(None); }
     let mut services = doc.get("service").and_then(Value::as_table).cloned().unwrap_or_default();
     let mut providers = profiles.clone();
     let mut work_id = None;
@@ -975,10 +981,10 @@ pub fn migrate_legacy_settings(text: &str) -> Result<Option<String>, String> {
         model.insert("provider".into(), Value::String(CUSTOM.into()));
     }
     let mut hear = doc.get("hear").and_then(Value::as_table).cloned().unwrap_or_default();
-    let live = string(active.get("live"));
-    let transcribe = active.get("transcribe").and_then(Value::as_str);
+    let live = old_live.trim().to_ascii_lowercase();
+    let transcribe = old_transcribe;
     let mut speech = doc.get("transcribe").and_then(Value::as_table).cloned().unwrap_or_default();
-    if work_id.is_some() && !hear.contains_key("by") {
+    if (work_id.is_some() || old_speech_choice) && !hear.contains_key("by") {
         let old_speech = speech.get(OPENAI).and_then(Value::as_table).cloned().unwrap_or_default();
         if transcribe == Some("") && live.is_empty() {
             hear.insert("by".into(), Value::String(NOBODY.into()));
@@ -991,20 +997,40 @@ pub fn migrate_legacy_settings(text: &str) -> Result<Option<String>, String> {
                 work_id.as_ref().and_then(|id| services.get(id)).and_then(Value::as_table).map_or(String::new(), |s| string(s.get("key_env")))
             } else { key };
             if key.is_empty() || key.eq_ignore_ascii_case("OPENAI_API_KEY") || key.eq_ignore_ascii_case("DEEPSEEK_API_KEY") {
-                return Err("旧独立转写服务需要独立的 key_env；请在新版本中重新配置听写服务".into());
+                if work_id.is_some() {
+                    return Err("旧独立转写服务需要独立的 key_env；请在新版本中重新配置听写服务".into());
+                }
+                // A built-in work provider may have an ambiguous legacy speech configuration.
+                // Keep its account usable but fail closed rather than routing the microphone to GPT Live.
+                hear.insert("by".into(), Value::String(NOBODY.into()));
+                hear.insert("always".into(), Value::Boolean(false));
+            } else {
+                let url = if live == "transcribe" {
+                    // In 0.3 the own-service probe prefers realtime for model names containing
+                    // "streaming". Explicitly use the former batch endpoint for old hands-free.
+                    let mut target = reqwest::Url::parse(&url).map_err(|_| "旧转写服务地址无效".to_string())?;
+                    let mut root = target.path().trim_end_matches('/').to_string();
+                    if !root.ends_with("/audio/transcriptions") {
+                        for suffix in ["/realtime", "/chat/completions", "/responses", "/models"] {
+                            if let Some(prefix) = root.strip_suffix(suffix) { root = prefix.to_string(); break; }
+                        }
+                        target.set_path(&format!("{root}/audio/transcriptions"));
+                    }
+                    target.to_string()
+                } else { url };
+                let id = std::iter::once("legacy_speech".to_string()).chain((2..).map(|i| format!("legacy_speech_{i}"))).find(|id| !services.contains_key(id)).unwrap();
+                let mut service = Table::new();
+                for (k,v) in [("name", "Legacy speech".into()), ("url", url), ("speech_model", model), ("key_env", key)] { service.insert(k.into(), Value::String(v)); }
+                services.insert(id.clone(), Value::Table(service));
+                let mut custom = old_speech;
+                for k in ["url", "model", "key_env"] { custom.remove(k); }
+                custom.insert("service".into(), Value::String(id));
+                // A hands-free legacy session intentionally used batch, not a realtime microphone.
+                if live == "transcribe" { custom.insert("streaming_model".into(), Value::String(String::new())); }
+                speech.insert(CUSTOM.into(), Value::Table(custom));
+                hear.insert("by".into(), Value::String(CUSTOM.into()));
+                hear.insert("always".into(), Value::Boolean(live == "transcribe"));
             }
-            let id = std::iter::once("legacy_speech".to_string()).chain((2..).map(|i| format!("legacy_speech_{i}"))).find(|id| !services.contains_key(id)).unwrap();
-            let mut service = Table::new();
-            for (k,v) in [("name", "Legacy speech".into()), ("url", url), ("speech_model", model), ("key_env", key)] { service.insert(k.into(), Value::String(v)); }
-            services.insert(id.clone(), Value::Table(service));
-            let mut custom = old_speech;
-            for k in ["url", "model", "key_env"] { custom.remove(k); }
-            custom.insert("service".into(), Value::String(id));
-            // A hands-free legacy session intentionally used batch, not a realtime microphone.
-            if live == "transcribe" { custom.insert("streaming_model".into(), Value::String(String::new())); }
-            speech.insert(CUSTOM.into(), Value::Table(custom));
-            hear.insert("by".into(), Value::String(CUSTOM.into()));
-            hear.insert("always".into(), Value::Boolean(live == "transcribe"));
         } else {
             // No conclusive custom speech setup: fail closed rather than start another microphone service.
             hear.insert("by".into(), Value::String(NOBODY.into()));
@@ -1200,6 +1226,45 @@ key_env = "SAYHAND_CUSTOM_TEST_SPEECH_KEY"
         let cfg = read(&open).unwrap();
         assert!(cfg.hears_all() && cfg.duplex().is_none());
         assert!(cfg.transcriber().unwrap().unwrap().streaming_model.is_empty());
+    }
+
+    #[test]
+    fn legacy_builtin_no_microphone_preserves_typing_only_and_chatgpt_account() {
+        for auth in ["api_key", "chatgpt"] {
+            for marker in ["", "custom_provider='remembered'\n"] {
+                let old = format!("[model]\nprovider='openai'\n{marker}[provider.openai]\nauth='{auth}'\nmodel='gpt-test'\ntier='fast'\nlive=''\ntranscribe=''\n");
+                let cfg = read(&old).unwrap();
+                assert_eq!(cfg.provider.auth, if auth == "chatgpt" { AuthMode::Chatgpt } else { AuthMode::ApiKey });
+                assert_eq!((cfg.provider.model.as_str(), cfg.provider.tier.as_str()), ("gpt-test", FAST));
+                assert!(cfg.ear_is_chosen() && cfg.whole());
+                assert!(cfg.ear.is_none() && cfg.transcriber().unwrap().is_none() && cfg.duplex().is_none());
+                let migrated = migrate_legacy_settings(&old).unwrap().unwrap();
+                assert!(migrate_legacy_settings(&migrated).unwrap().is_none());
+                assert!(read(&migrated).unwrap().transcriber().unwrap().is_none());
+                assert!(read(&as_they_talk(&old, "", old.clone()).unwrap()).unwrap().transcriber().unwrap().is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_builtin_handsfree_stays_local_batch_and_never_opens_gpt_live() {
+        let old = "[provider.openai]\nauth='chatgpt'\nmodel='gpt-test'\ntier='fast'\nlive='transcribe'\ntranscribe='openai'\n";
+        // With no conclusive separate service or no separate key, the work account remains valid,
+        // and there is no speech session rather than an accidental GPT Live session.
+        for source in [old.to_string(), format!("{old}[transcribe.openai]\nurl='http://127.0.0.1:18769/v1'\nmodel='local-streaming-asr'\nkey_env='OPENAI_API_KEY'\n")] {
+            let cfg = read(&source).unwrap();
+            assert!(cfg.ear_is_chosen() && cfg.ear.is_none() && cfg.duplex().is_none() && cfg.transcriber().unwrap().is_none());
+            assert_eq!(cfg.provider.auth, AuthMode::Chatgpt);
+        }
+        let source = format!("{old}[transcribe.openai]\nurl='http://127.0.0.1:18769/v1'\nmodel='local-streaming-asr'\nstreaming_model='local-streaming-asr'\nkey_env='SAYHAND_LOCAL_STREAM_KEY'\n");
+        let cfg = read(&source).unwrap();
+        assert_eq!(cfg.ear, Some(Ear::Custom));
+        assert!(cfg.hears_all() && cfg.duplex().is_none());
+        let speech = cfg.transcriber().unwrap().unwrap();
+        assert_eq!(speech.url, "http://127.0.0.1:18769/v1/audio/transcriptions");
+        assert_eq!(speech.key_env, "SAYHAND_LOCAL_STREAM_KEY");
+        assert!(speech.streaming_model.is_empty());
+        assert_eq!(cfg.provider.auth, AuthMode::Chatgpt);
     }
 
     #[test]

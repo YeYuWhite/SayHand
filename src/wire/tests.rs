@@ -378,10 +378,12 @@ async fn all(r: reqwest::Response, format: Format) -> Result<Vec<Value>> {
 /// A whole conversation of two questions over HTTP, in every language, as a stream and in one piece.
 #[tokio::test]
 async fn it_goes_there_and_back() {
-    let chat_whole = json!({"choices": [{"message": {"role": "assistant", "content": null, "tool_calls": [{"id": "a", "type": "function", "function": {"name": "act", "arguments": "{}"}}]}, "finish_reason": "tool_calls"}], "usage": {"prompt_tokens": 1}});
+    let chat_whole = json!({"choices": [{"message": {"role": "assistant", "content": null, "tool_calls": [{"id": "a", "type": "function", "function": {"name": "act", "arguments": "{}"}}]}, "finish_reason": "tool_calls"}], "service_tier": "default", "usage": {"prompt_tokens": 1}});
     let messages_whole = json!({"type": "message", "content": [{"type": "tool_use", "id": "a", "name": "act", "input": {}}], "stop_reason": "tool_use", "usage": {"input_tokens": 1}});
-    let responses_whole = json!({"id": "r", "status": "completed", "error": null, "output": [{"type": "function_call", "id": "f", "call_id": "a", "name": "act", "arguments": "{}"}], "usage": {"input_tokens": 1}});
-    let chat_stream = format!(": hello\r\n\r\ndata:{}\r\n\r\ndata: {}\r\n\r\ndata: [DONE]\r\n\r\n", chat(json!({"tool_calls": [{"index": 0, "id": "a", "function": {"name": "act", "arguments": "{}"}}]})), stopped("tool_calls"));
+    let responses_whole = json!({"id": "r", "status": "completed", "service_tier": "priority", "error": null, "output": [{"type": "function_call", "id": "f", "call_id": "a", "name": "act", "arguments": "{}"}], "usage": {"input_tokens": 1}});
+    let mut chat_stop = stopped("tool_calls");
+    chat_stop["service_tier"] = json!("priority");
+    let chat_stream = format!(": hello\r\n\r\ndata:{}\r\n\r\ndata: {}\r\n\r\ndata: [DONE]\r\n\r\n", chat(json!({"tool_calls": [{"index": 0, "id": "a", "function": {"name": "act", "arguments": "{}"}}]})), chat_stop);
     let messages_stream = stream(&[json!({"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": "a", "name": "act", "input": {}}}), json!({"type": "content_block_stop", "index": 0}), json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"}}), json!({"type": "message_stop"})]);
     let responses_stream = stream(&[json!({"type": "response.output_item.added", "item": {"type": "function_call", "id": "f", "call_id": "a", "name": "act"}}), json!({"type": "response.completed", "response": responses_whole})]);
     let http = crate::vision::client().unwrap();
@@ -399,6 +401,14 @@ async fn it_goes_there_and_back() {
         let first = m.post(&http, &address, Some(&key), m.whole(&question()).to_string().into()).await.unwrap();
         let out = all(first, format).await.unwrap();
         assert_eq!(calls(&out), [("act".into(), "{}".into())], "{format:?} {kind}");
+        // The real normalization boundary retains provider evidence; never infer a tier for Messages.
+        let expected = match (format, kind) {
+            (Format::Chat, "application/json") => Some("default"),
+            (Format::Chat | Format::Responses, _) => Some("priority"),
+            _ => None,
+        };
+        assert_eq!(out.last().unwrap()["response"]["service_tier"].as_str(), expected);
+
         let mut next = m.whole(&question());
         next[format.field()].as_array_mut().unwrap().extend(m.kept(&out.last().unwrap()["response"]["kept"]));
         m.post(&http, &address, Some(&key), next.to_string().into()).await.unwrap();

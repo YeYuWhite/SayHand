@@ -22,21 +22,28 @@ python -m pip install aiohttp numpy sherpa-onnx
 python tools/local_stream_asr/bridge.py --tokens <tokens.txt> --encoder <encoder.onnx> --decoder <decoder.onnx> --joiner <joiner.onnx>
 ```
 
-Then configure SayHand via **Custom API → Speech transcription → Hold the shortcut to talk**. Set the transcription URL to the local bridge, enter its batch transcription model and its optional streaming model (both `local-streaming-asr` with this bridge), and supply the separate local-only key. A blank streaming model selects batch transcription; off/hands-free do not select the streaming field. The model-list check does not exercise the realtime WebSocket.
+In the v0.3.0 Settings home, open **Speech model (听写模型) → Custom (自定义) → Add a provider (添加服务商)**. Leave the action model unchanged. Enter URL `http://127.0.0.1:18769/v1`, model name `local-streaming-asr`, and the separate local-only bearer key configured above. Click **Test (测试)** and then **Use it (使用)**. Unlike the 0.2 preview, v0.3.0 probes the service with a short synthesized speech sample (not your microphone); the model name containing “streaming” prioritizes the realtime WebSocket. Confirm the result says that words appear while you speak. Return home and select **Hold to talk (按住说话)**; do not turn on continuous listening. Each launch starts in demo mode until you explicitly select real execution.
 
-Equivalent manual settings:
+Equivalent manual settings, if editing the settings file:
 
 ```toml
-[transcribe.openai]
+[service.local_stream_asr]
+name = "Local Streaming ASR"
 url = "http://127.0.0.1:18769/v1"
-model = "local-streaming-asr"
-streaming_model = "local-streaming-asr"
+speech_model = "local-streaming-asr"
 key_env = "SAYHAND_LOCAL_STREAM_KEY"
+
+[hear]
+by = "custom"
+always = false
+
+[transcribe.custom]
+service = "local_stream_asr"
 usd_per_hour = 0
 streaming_usd_per_hour = 0
 ```
 
-Use a provider with `transcribe = "openai"` and `live = ""` (F8 push-to-talk). Do not put an external API key in the local ASR key variable or enable continuous speech capture.
+The action provider is independent. A local-only key must not be a cloud API key. To force batch transcription rather than realtime, set the speech service URL to the full `http://127.0.0.1:18769/v1/audio/transcriptions` endpoint and test that address again. A successful local model-list check alone does not establish realtime recognition.
 
 ```text
 cd tools/local_stream_asr
