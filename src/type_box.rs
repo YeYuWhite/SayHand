@@ -4,6 +4,8 @@
 use anyhow::{Context, Result};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::Arc;
+use crate::ime_ptt::{Session as PttSession, Settle, Poll, InjectedChord};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
@@ -38,6 +40,7 @@ pub fn is_focused() -> bool {
 /// To that window: the user is back from the menu, or (0) has turned to something else there.
 const BACK: u32 = WM_APP + 1;
 const DEDICATE: u32 = WM_APP + 2;
+const PTT_TICK: usize = 2;
 
 /// The menu of the ball opens. It takes the focus, but what the user has typed so far stays where it is.
 pub fn menu_opens() {
@@ -117,6 +120,8 @@ struct Inner {
     drafts: Option<Rc<dyn Fn(DraftEvent)>>,
     persistent: Cell<bool>,
     draft: RefCell<DraftState>,
+    ptt: Option<Arc<PttSession>>,
+    revision: Cell<u64>,
 }
 
 impl Inner {
@@ -135,6 +140,7 @@ impl Inner {
             // Reading the native field can re-enter; do it outside the state borrow.
             let now = unsafe { text(self.edit) };
             self.observe(|d| d.changed(now));
+            if self.ptt.is_some() { self.revision.set(self.revision.get().wrapping_add(1)); }
         }
     }
 }
@@ -360,25 +366,33 @@ impl Drop for TypeBox {
 
 /// `at`: its top left corner on the desktop. `font`: in pixels. `hint` is there until something is typed.
 pub fn open(at: (i32, i32), sizes: Sizes, font: f32, hint: &str, on: impl Fn(Said) + Send + 'static) -> Result<(TypeBox, Room)> {
-    open_impl(at, sizes, font, hint, on, None, false)
+    open_impl(at, sizes, font, hint, on, None, false, None)
 }
 
 /// Opt-in local observer. Callback runs on the input-box UI thread; it must not block.
 /// This does not read candidate data, or type into another program.
 #[allow(dead_code)]
 pub fn open_observed(at: (i32, i32), sizes: Sizes, font: f32, hint: &str, on: impl Fn(Said) + Send + 'static, drafts: impl Fn(DraftEvent) + Send + 'static) -> Result<(TypeBox, Room)> {
-    open_impl(at, sizes, font, hint, on, Some(Box::new(drafts)), false)
+    open_impl(at, sizes, font, hint, on, Some(Box::new(drafts)), false, None)
 }
 
 pub fn open_draft(at: (i32, i32), sizes: Sizes, font: f32, hint: &str, on: impl Fn(Said) + Send + 'static, drafts: impl Fn(DraftEvent) + Send + 'static) -> Result<(TypeBox, Room)> {
-    open_impl(at, sizes, font, hint, on, Some(Box::new(drafts)), true)
+    open_impl(at, sizes, font, hint, on, Some(Box::new(drafts)), true, None)
 }
 
-fn open_impl(at: (i32, i32), sizes: Sizes, font: f32, hint: &str, on: impl Fn(Said) + Send + 'static, drafts: Option<Box<dyn Fn(DraftEvent) + Send>>, persistent: bool) -> Result<(TypeBox, Room)> {
+pub fn open_ptt(at: (i32, i32), sizes: Sizes, font: f32, hint: &str, on: impl Fn(Said) + Send + 'static, drafts: impl Fn(DraftEvent) + Send + 'static, ptt: Arc<PttSession>) -> Result<(TypeBox, Room)> {
+    open_impl(at, sizes, font, hint, on, Some(Box::new(drafts)), true, Some(ptt))
+}
+
+fn open_impl(at: (i32, i32), sizes: Sizes, font: f32, hint: &str, on: impl Fn(Said) + Send + 'static, drafts: Option<Box<dyn Fn(DraftEvent) + Send>>, persistent: bool, ptt: Option<Arc<PttSession>>) -> Result<(TypeBox, Room)> {
     let (tx, rx) = std::sync::mpsc::channel();
     let hint = hint.encode_utf16().collect();
     #[cfg(test)]
     let test_desktop = TEST_DESKTOP.get();
+    #[cfg(test)]
+    let test_ptt_focus = TEST_PTT_FOCUS.with_borrow(|x|x.clone());
+    #[cfg(test)]
+    let test_ptt_held = TEST_PTT_HELD.with_borrow(|x| x.clone());
     std::thread::spawn(move || {
         #[cfg(test)]
         if test_desktop != 0 {
@@ -387,11 +401,15 @@ fn open_impl(at: (i32, i32), sizes: Sizes, font: f32, hint: &str, on: impl Fn(Sa
                 let _ = tx.send(Err(anyhow::anyhow!("could not attach the isolated test desktop")));
                 return;
             }
+            TEST_DESKTOP.set(test_desktop);
+            TEST_PTT_FOCUS.set(test_ptt_focus);
+            TEST_PTT_HELD.set(test_ptt_held);
         }
+        if ptt.as_ref().is_some_and(|r| !r.pending()) { let _ = tx.send(Err(anyhow::anyhow!("ptt request canceled"))); return; }
         let before = unsafe { GetForegroundWindow() };
         let on: Rc<dyn Fn(Said)> = Rc::new(on);
         let drafts = drafts.map(|f| -> Rc<dyn Fn(DraftEvent)> { Rc::new(f) });
-        let made = unsafe { make(at, sizes, font, hint, on.clone(), drafts, persistent) };
+        let made = unsafe { make(at, sizes, font, hint, on.clone(), drafts, persistent, ptt.clone()) };
         let ok = made.as_ref().map(|h| (TypeBox { thread: unsafe { GetCurrentThreadId() }, window: h.0 as isize, at: Cell::default() }, ROOM.get())).map_err(|e| anyhow::anyhow!("{e:#}"));
         if let Ok(hwnd) = &made {
             OPEN.fetch_add(1, Ordering::Relaxed);
@@ -399,16 +417,38 @@ fn open_impl(at: (i32, i32), sizes: Sizes, font: f32, hint: &str, on: impl Fn(Sa
             if persistent { PERSISTENT.store(hwnd.0 as isize, Ordering::Release); }
         }
         let _ = tx.send(ok);
-        let (Ok(hwnd), Some(i)) = (made, inner()) else { return };
+        let (Ok(hwnd), Some(i)) = (made, inner()) else { if let Some(r) = ptt { r.cancel(); } return };
+        let mut chord = None;
         let line = unsafe {
-            // only now, when the ball does not wait for us any more: where Windows refuses the focus, it takes two seconds to say so
-            if persistent {
+            if let Some(r) = &i.ptt {
+                if r.pending() && ptt_down(r.key) {
+                    let _ = SetForegroundWindow(hwnd);
+                    if GetForegroundWindow() == hwnd { let _ = SetFocus(Some(i.edit)); }
+                }
+                let focused = ptt_focused(hwnd, i.edit);
+                let focus_ms=r.age().as_millis() as u64;
+                i.observe(|_| Some(DraftEvent::Focus(focused)));
+                // No input injection before actual focus or after an early release.
+                // All modifiers must be physically clear before we own the chord.
+                let simulated = cfg!(test);
+                if focused && r.pending() && ptt_down(r.key) && ptt_modifiers_clear() && ptt_focused(hwnd,i.edit) {
+                    chord = InjectedChord::start(simulated);
+                }
+                let inject_ms=r.age().as_millis() as u64;
+                if chord.is_none() || !r.ready(hwnd.0 as usize, ptt_focused(hwnd,i.edit)) || SetTimer(Some(hwnd), PTT_TICK, 20, None) == 0 { r.cancel(); }
+                else {
+                    println!("IME PTT: focus={focus_ms}ms, shortcut={inject_ms}ms");
+                    i.observe(|_| Some(DraftEvent::PttStarted(focus_ms,inject_ms)));
+                }
+            } else if persistent {
                 let _ = SetForegroundWindow(hwnd);
                 if GetForegroundWindow() == hwnd { let _ = SetFocus(Some(i.edit)); }
                 i.observe(|_| Some(DraftEvent::Focus(GetForegroundWindow() == hwnd)));
             } else { focus(hwnd, i.edit); }
-            serve(i.edit)
+            if i.ptt.as_ref().is_some_and(|r| r.cancelled()) { None } else { serve(i.edit, &mut chord) }
         };
+        // Release only our successfully injected keys, before restoring old focus.
+        drop(chord.take());
         unsafe {
             // only if nobody else has taken it in the meantime
             if GetForegroundWindow() == hwnd && !before.is_invalid() {
@@ -423,13 +463,14 @@ fn open_impl(at: (i32, i32), sizes: Sizes, font: f32, hint: &str, on: impl Fn(Sa
             let _ = DeleteObject(BRUSH.take().into());
         }
         OPEN.fetch_sub(1, Ordering::Relaxed);
+        if let Some(r) = &i.ptt { if line.is_none() { r.cancel(); } }
         i.observe(|d| d.finish(line.clone()));
         on(Said::Line(line));
     });
     rx.recv().context("输入框的线程退出")?
 }
 
-unsafe fn make((x, y): (i32, i32), sizes: Sizes, font: f32, hint: Vec<u16>, on: Rc<dyn Fn(Said)>, drafts: Option<Rc<dyn Fn(DraftEvent)>>, persistent: bool) -> Result<HWND> {
+unsafe fn make((x, y): (i32, i32), sizes: Sizes, font: f32, hint: Vec<u16>, on: Rc<dyn Fn(Said)>, drafts: Option<Rc<dyn Fn(DraftEvent)>>, persistent: bool, ptt: Option<Arc<PttSession>>) -> Result<HWND> {
     unsafe {
         let module = GetModuleHandleW(None)?;
         let class = w!("sayhand line");
@@ -455,7 +496,7 @@ unsafe fn make((x, y): (i32, i32), sizes: Sizes, font: f32, hint: Vec<u16>, on: 
         SendMessageW(edit, WM_SETFONT, Some(WPARAM(letters.0 as usize)), Some(LPARAM(0)));
         let usual = SetWindowLongPtrW(edit, GWLP_WNDPROC, edit_proc as *const () as isize);
         USUAL.set(std::mem::transmute::<isize, WNDPROC>(usual));
-        let i = Rc::new(Inner { edit, letters, hint, sizes, on, drafts, persistent: Cell::new(persistent), draft: RefCell::default() });
+        let i = Rc::new(Inner { edit, letters, hint, sizes, on, drafts, persistent: Cell::new(persistent), draft: RefCell::default(), ptt, revision: Cell::new(0) });
         ROOM.set(Room { long: false, rows: 1, row });
         place(&i, ROOM.get());
         INNER.set(Some(i));
@@ -474,11 +515,65 @@ unsafe fn focus(hwnd: HWND, edit: HWND) {
     }
 }
 
+fn ptt_down(key:u16) -> bool {
+    #[cfg(test)]
+    if TEST_DESKTOP.get()!=0 { if let Some(v)=TEST_PTT_HELD.with_borrow(|h|h.clone()) { return v.load(Ordering::Acquire); } }
+    crate::ime_ptt::key_down(key)
+}
+fn ptt_modifiers_clear() -> bool {
+    #[cfg(test)]
+    if TEST_DESKTOP.get()!=0 && TEST_PTT_HELD.with_borrow(|h| h.is_some()) { return true; }
+    crate::ime_ptt::modifiers_clear()
+}
+
+fn ptt_focused(parent: HWND, edit: HWND) -> bool {
+    // The test override is available only in the explicitly isolated desktop.
+    #[cfg(test)]
+    if TEST_DESKTOP.get()!=0 { if let Some(focus)=TEST_PTT_FOCUS.with_borrow(|h|h.clone()) { return focus.load(Ordering::Acquire); } }
+    unsafe { GetForegroundWindow() == parent && GetFocus() == edit }
+}
+
 /// Until Enter or Esc is pressed, or the window is told to go. Enter together with Shift begins a new line.
-unsafe fn serve(edit: HWND) -> Option<String> {
+unsafe fn serve(edit: HWND, chord: &mut Option<InjectedChord>) -> Option<String> {
     let mut m = MSG::default();
+    let mut settle = Settle::default();
+    let mut waiting = false;
+    let mut last_tick = std::time::Instant::now();
     unsafe {
-        while GetMessageW(&mut m, None, 0, 0).as_bool() {
+        while GetMessageW(&mut m, None, 0, 0).0 > 0 {
+            if let Some(i) = inner() && let Some(ptt) = &i.ptt {
+                if ptt.cancelled() { return None; }
+                if m.message == WM_TIMER && m.wParam.0 == PTT_TICK {
+                    let h = HWND(WINDOW.load(Ordering::Relaxed) as *mut _);
+                    // Only this EDIT's thread checks focus and snapshots. No external
+                    // text is read. A lost focus cancels automation rather than guessing.
+                    let focused = ptt_focused(h, edit);
+                    let now = std::time::Instant::now();
+                    if !focused || now.duration_since(last_tick) > std::time::Duration::from_secs(1) || (!ptt.ending() && ptt.age() >= crate::ime_ptt::HOLD_LIMIT) {
+                        ptt.cancel(); return None;
+                    }
+                    last_tick = now;
+                    if !ptt.ending() && !ptt_down(ptt.key) {
+                        // A release transitions once; zero return after cancellation
+                        // never creates another release or submit. Real focus was checked above.
+                        if !chord.as_mut().is_some_and(|c| c.release()) || !ptt.end() { ptt.cancel(); return None; }
+                        drop(chord.take());
+                    }
+                    if ptt.ending() {
+                        if !waiting { waiting = true; i.observe(|_| Some(DraftEvent::PttWaiting)); }
+                        match settle.tick(std::time::Instant::now(), focused, COMPOSES.get(), i.revision.get(), text(edit)) {
+                            Poll::Wait => {},
+                            Poll::Cancel => { ptt.cancel(); return None; },
+                            Poll::Submit(line) => {
+                                // Recheck actual HWND, EDIT focus, and composition immediately before claiming.
+                                if ptt_focused(h, edit) && !COMPOSES.get() && ptt.claim() { return Some(line); }
+                                ptt.cancel(); return None;
+                            }
+                        }
+                    }
+                    continue;
+                }
+            }
             // while an input method is at work it gets these keys, and they come under another name
             if m.message == WM_KEYDOWN && m.hwnd == edit && !COMPOSES.get() {
                 let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
@@ -488,7 +583,7 @@ unsafe fn serve(edit: HWND) -> Option<String> {
                 let ctrl = ctrl || m.lParam.0 == TEST_CTRL_ENTER;
                 match VIRTUAL_KEY(m.wParam.0 as u16) {
                     VK_ESCAPE => return None,
-                    VK_RETURN if submit_key(inner().is_some_and(|i| i.persistent.get()), ctrl, GetKeyState(VK_SHIFT.0 as i32) < 0, COMPOSES.get()) => {
+                    VK_RETURN if !inner().is_some_and(|i| i.ptt.is_some()) && submit_key(inner().is_some_and(|i| i.persistent.get()), ctrl, GetKeyState(VK_SHIFT.0 as i32) < 0, COMPOSES.get()) => {
                         let line = text(edit).trim().to_string();
                         if !line.is_empty() {
                             return Some(line);
@@ -506,7 +601,7 @@ unsafe fn serve(edit: HWND) -> Option<String> {
 }
 
 #[cfg(test)]
-thread_local! { static TEST_DESKTOP: Cell<isize> = const { Cell::new(0) }; }
+thread_local! { static TEST_DESKTOP: Cell<isize> = const { Cell::new(0) }; static TEST_PTT_FOCUS: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) }; static TEST_PTT_HELD: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) }; }
 
 #[cfg(test)]
 const TEST_CTRL_ENTER: isize = 0x5348_7E11;
@@ -591,6 +686,91 @@ mod tests {
                 }
             }
             assert!(rx.try_iter().all(|e| !matches!(e, DraftEvent::Submitted(_))));
+            drop(field);
+        }).join().unwrap();
+    }
+
+    /// Private desktop, real EDIT windows/messages, synthetic focus states.
+    /// No foreground injection, real keyboard, microphone or model.
+    #[test]
+    #[ignore]
+    fn native_ime_ptt_editor_messages() {
+        std::thread::spawn(|| unsafe {
+            use windows::Win32::System::StationsAndDesktops::*;
+            use std::time::{Duration,Instant};
+            let desktop = CreateDesktopW(w!("sayhand-ptt-message-test"),None,None,DESKTOP_CONTROL_FLAGS(0),GENERIC_ALL.0,None).unwrap();
+            SetThreadDesktop(desktop).unwrap();
+            TEST_DESKTOP.set(desktop.0 as isize);
+            let start = |focused: bool, down: bool| {
+                let focus=Arc::new(AtomicBool::new(focused));
+                TEST_PTT_FOCUS.set(Some(focus.clone()));
+                let held=Arc::new(AtomicBool::new(down));
+                TEST_PTT_HELD.set(Some(held.clone()));
+                let session=PttSession::new(0x87);
+                let (events, rx)=std::sync::mpsc::channel();
+                let (field,_)=open_ptt((10,10), Sizes{short:112,long:290,rows:5},14.0,"test", |_|{}, move |e| { let _=events.send(e); },session.clone()).unwrap();
+                (session,field,rx,held,focus)
+            };
+            let (denied,field,rx,_,_)=start(false,true);
+            let until=Instant::now()+Duration::from_secs(3);
+            loop { if matches!(rx.recv_timeout(until.saturating_duration_since(Instant::now())).unwrap(),DraftEvent::Canceled) {break;} }
+            assert!(denied.cancelled() && denied.ready_hwnd().is_none());
+            drop(field);
+            let (short,field,rx,_,_)=start(true,false);
+            let until=Instant::now()+Duration::from_secs(3);
+            loop { match rx.recv_timeout(until.saturating_duration_since(Instant::now())).unwrap() {
+                DraftEvent::Canceled => break,
+                DraftEvent::Submitted(_) | DraftEvent::PttStarted(..) => panic!("released before focus must never inject or submit"),
+                _=>{}
+            }}
+            assert!(short.cancelled()); drop(field);
+            let (session,field,rx,held,_)=start(true,true);
+            let actual=GetThreadDesktop(field.thread).unwrap();
+            let desktop_name=|d:HDESK| { let mut n=[0u16;64]; GetUserObjectInformationW(HANDLE(d.0),UOI_NAME,Some(n.as_mut_ptr().cast()),128,None).unwrap(); String::from_utf16_lossy(&n[..n.iter().position(|&x|x==0).unwrap_or(n.len())]) };
+            assert_eq!(desktop_name(actual),desktop_name(desktop)); assert_ne!(desktop_name(actual),"Default");
+            let h=HWND(field.window as *mut _); let e=FindWindowExW(Some(h),None,w!("EDIT"),None).unwrap();
+            let deadline=Instant::now()+Duration::from_secs(2);
+            while session.ready_hwnd().is_none() && Instant::now()<deadline { std::thread::sleep(Duration::from_millis(10)); }
+            assert_eq!(session.ready_hwnd(),Some(h.0 as usize));
+            SendMessageW(e,WM_SETTEXT,None,Some(LPARAM(w!("草稿").0 as isize)));
+            held.store(false,Ordering::Release);
+            SendMessageW(e,WM_IME_STARTCOMPOSITION,None,None);
+            std::thread::sleep(Duration::from_millis(1700));
+            assert!(rx.try_iter().all(|v| !matches!(v,DraftEvent::Submitted(_) | DraftEvent::Canceled)));
+            SendMessageW(e,WM_IME_ENDCOMPOSITION,None,None);
+            SendMessageW(e,WM_SETTEXT,None,Some(LPARAM(w!("最终润色文本").0 as isize)));
+            let until=Instant::now()+Duration::from_secs(5);
+            loop { match rx.recv_timeout(until.saturating_duration_since(Instant::now())).unwrap() {
+                DraftEvent::Submitted(x) => {assert_eq!(x,"最终润色文本");break;},
+                DraftEvent::Canceled => panic!("unexpected cancellation"),
+                _=>{}
+            }}
+            assert!(session.commit());assert!(!session.commit());
+            assert!(rx.try_iter().all(|v| !matches!(v,DraftEvent::Submitted(_))));
+            drop(field);
+
+            let (canceled,field,rx,_,focus)=start(true,true);
+            let deadline=Instant::now()+Duration::from_secs(2);
+            while canceled.ready_hwnd().is_none() && Instant::now()<deadline { std::thread::sleep(Duration::from_millis(10)); }
+            assert!(canceled.ready_hwnd().is_some());
+            focus.store(false,Ordering::Release);
+            let until=Instant::now()+Duration::from_secs(3);
+            loop { match rx.recv_timeout(until.saturating_duration_since(Instant::now())).unwrap() {
+                DraftEvent::Canceled => break,
+                DraftEvent::Submitted(_) => panic!("cancel must never submit"),
+                _=>{}
+            }}
+            drop(field);
+            let (empty,field,rx,held,_)=start(true,true);
+            let deadline=Instant::now()+Duration::from_secs(2);
+            while empty.ready_hwnd().is_none() && Instant::now()<deadline { std::thread::sleep(Duration::from_millis(10)); }
+            assert!(empty.ready_hwnd().is_some()); held.store(false,Ordering::Release);
+            let until=Instant::now()+Duration::from_secs(8);
+            loop { match rx.recv_timeout(until.saturating_duration_since(Instant::now())).unwrap() {
+                DraftEvent::Canceled => break,
+                DraftEvent::Submitted(_) => panic!("empty draft must never submit"),
+                _=>{}
+            }}
             drop(field);
         }).join().unwrap();
     }

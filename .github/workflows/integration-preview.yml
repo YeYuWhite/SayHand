@@ -1,7 +1,7 @@
 name: SayHand Windows integration preview
 on:
   push:
-    branches: [feat/ime-hotkey]
+    branches: [feat/ime-ptt-single]
   workflow_dispatch:
 permissions:
   contents: read
@@ -77,13 +77,17 @@ jobs:
         shell: pwsh
         run: |
           $env:SAYHAND_TEST_PYTHON_BRIDGE = '1'
-          $filters = @('type_box::', 'draft_hotkey_tests::', 'draft_preview::', 'draft_status_row_does_not_cover_native_edit', 'speech_preview_', 'early_local_', 'write_along::tests::', 'accounts::tests::', 'wire::tests::', 'legacy_', 'hearing::tests::', 'key::tests::', 'chatgpt::tests::', 'what_the_user_has_switched_off', 'service_tier_evidence_never_substitutes_configured_value', 'execution_mode_', 'input_hook::tests::')
+          $filters = @('type_box::', 'draft_hotkey_tests::', 'ime_ptt_', 'draft_preview::', 'draft_status_row_does_not_cover_native_edit', 'speech_preview_', 'early_local_', 'write_along::tests::', 'accounts::tests::', 'wire::tests::', 'legacy_', 'hearing::tests::', 'key::tests::', 'chatgpt::tests::', 'what_the_user_has_switched_off', 'service_tier_evidence_never_substitutes_configured_value', 'execution_mode_', 'input_hook::tests::')
           foreach ($filter in $filters) {
             cargo test --locked -j 3 $filter -- --test-threads=2
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
       - name: Isolated native EDIT message smoke
         run: cargo test --locked -j 3 native_dedicated_draft_rewrite_focus_and_submit -- --ignored --test-threads=1
+      - name: Isolated held-IME native EDIT message smoke
+        run: cargo test --locked -j 3 native_ime_ptt_editor_messages -- --ignored --test-threads=1
+      - name: Native F24 OS registration and release contract (hosted runner only)
+        run: python tools/ime_ptt_hotkey_smoke.py
       - name: Build GUI and CLI with explicitly selected session execution
         run: cargo build --locked -j 3
       - name: Isolated real CLI smoke (fake local ASR, no external model or input)
@@ -121,6 +125,6 @@ jobs:
           Get-FileHash preview/sayhand.exe -Algorithm SHA256
       - uses: actions/upload-artifact@v4
         with:
-          name: SayHand-v0.3.0-integration-preview-Windows-x64
+          name: SayHand-v0.3.0-IME-PTT-Windows-x64
           path: preview/
           retention-days: 7

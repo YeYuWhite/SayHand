@@ -39,3 +39,42 @@ The native message test is synthetic, not a claim of WeChat IME compatibility.
 快捷键冲突可修改 [hotkeys] draft，也可从托盘打开。
 此版本未验证微信输入法真实专有语音流程；CI 仅验证标准 Windows EDIT
 消息链，不需要下载新模型。草稿及相邻快照暂未改动的前缀都未确认、不上传。
+
+## Independent held-IME shortcut / 输入法按住说话
+
+- This optional feature starts **disabled**. Enable it from SayHand settings
+  and select a dedicated unused extended function key (F24 by default).
+- Keep the original RustMote executable, usual startup and audio settings.
+  In its existing settings, change only the voice shortcut to the same F24
+  (hold mode; not tap). Leave WeType's own voice shortcut Ctrl+left Win as is.
+- Hold F24 using your remote. SayHand opens its private editable text box.
+  Only after its own actual field has focus does it press the WeType
+  shortcut. It releases that shortcut after F24 is released and waits
+  for the final native EDIT text to settle and any IME composition to end.
+  No draft is sent during capture. Escape cancels. Demo still performs
+  no actual computer actions; Real execution requires the separate explicit switch.
+- If focus cannot be obtained, the shortcut is already occupied, a user
+  modifier is being held, the application changes mode, or the draft is
+  canceled or empty, it must not submit an instruction.
+- F24 is a dedicated global Windows hotkey, not a way to identify a specific
+  remote or process. The original RustMote produces the same key-up after
+  a normal physical release or an abnormal release (e.g. Bluetooth drop
+  or audio timeout). Therefore a stable draft may submit after either.
+  Try Demo and a harmless short command first; lock-screen/focus/timeout
+  checks reduce but cannot eliminate that underlying ambiguity.
+- RustMote has a configurable audio lead-in (180 ms in the prior setup).
+  Slow foreground activation or WeType startup can lose the beginning of
+  speech; the app can report activation time, but the physical first-word
+  result and proprietary WeType final rewrite still require real-device
+  testing. If necessary adjust the existing RustMote lead-in, not its audio
+  routing.
+- No extra launchers, services, model downloads, interprocess socket or
+  RustMote modification are required. The previous manual draft shortcut
+  and ordinary F8 speech path remain available.
+
+中文：只打开新 SayHand（不用联合启动），退出旧的 SayHand 后，
+在设置里启用「输入法按住说话」，默认 F24。RustMote 原版现有的
+语音快捷键改为 F24，保持按住模式；微信输入法仍用 Ctrl+左 Win。
+遥控器按住说、松开等待最终整理并自动发送，Esc 取消。请先用演示模式
+做短句测试。如果断连导致 F24 被动释放，Windows 不会告知释放原因；
+可能提交已有稳定文字，不能保证与真实物理松键完全等价。

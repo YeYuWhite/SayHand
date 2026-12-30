@@ -114,7 +114,7 @@ impl Lang {
 
 section!(App { language: Language = Language::Auto, proxy: String = String::new() });
 section!(Memory { keep_days: u32 = 7 });
-section!(Hotkeys { toggle: String = "ctrl+alt+shift+f9".into(), confirm: String = "ctrl+alt+shift+enter".into(), talk: String = "f8".into(), draft: String = "ctrl+alt+space".into() });
+section!(Hotkeys { toggle: String = "ctrl+alt+shift+f9".into(), confirm: String = "ctrl+alt+shift+enter".into(), talk: String = "f8".into(), draft: String = "ctrl+alt+space".into(), ime_ptt_enabled: bool = false, ime_ptt_key: String = "f24".into() });
 section!(Audio { microphone: String = String::new() });
 section!(Mouse { size: u32 = 20, rest_s: f64 = 4.0, speed: Speed = Speed::Fast, fast_ms: Way = [180.0, 260.0, 520.0], in_a_row_ms: Way = [110.0, 170.0, 320.0], slow_ms: Way = [380.0, 800.0, 1300.0], still_ms: u64 = 50, patience_ms: u64 = 2000, stroke_ms: u64 = 60 });
 section!(Keyboard { letter_ms: u64 = 15 });

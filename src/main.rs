@@ -45,6 +45,7 @@ mod probe;
 mod prompts;
 mod proxy;
 mod replay;
+mod ime_ptt;
 mod services;
 mod settings_window;
 mod sim;

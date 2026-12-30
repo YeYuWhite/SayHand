@@ -25,6 +25,8 @@ pub(super) struct Preview {
     revised: bool,
     unchanged_prefix: usize,
     focused: bool,
+    ptt_waiting: bool,
+    ptt_timing: Option<(u64,u64)>,
 }
 
 impl Preview {
@@ -34,6 +36,8 @@ impl Preview {
         self.revised = false;
         self.unchanged_prefix = 0;
         self.focused = false;
+        self.ptt_waiting = false;
+        self.ptt_timing = None;
         self.active = Some((self.next, Phase::default()));
         self.next
     }
@@ -48,6 +52,8 @@ impl Preview {
 
     pub fn revised(&self) -> bool { self.revised }
     pub fn focused(&self) -> bool { self.focused }
+    pub fn ptt_waiting(&self) -> bool { self.ptt_waiting }
+    pub fn ptt_timing(&self) -> Option<(u64,u64)> { self.ptt_timing }
     pub fn unchanged_prefix(&self) -> usize { self.unchanged_prefix }
 
     pub fn close(&mut self) {
@@ -74,6 +80,8 @@ impl Preview {
                 self.last = text;
                 Outcome::Update
             }
+            DraftEvent::PttStarted(focus,injected) => { self.ptt_timing=Some((focus,injected)); Outcome::Update }
+            DraftEvent::PttWaiting => { self.ptt_waiting = true; Outcome::Update }
             DraftEvent::Focus(active) => { self.focused = active; Outcome::Update }
             DraftEvent::Composing(active) => {
                 phase.composing = active;

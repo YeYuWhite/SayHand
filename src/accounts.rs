@@ -294,6 +294,8 @@ fn chosen(id: &str, value: &str, cfg: &Config) -> Option<Lines> {
         ("lang", "zh" | "en") => line("app", "language", value),
         ("mic", _) => line("audio", "microphone", value),
         ("mode", "key" | "open") => vec![("hear".into(), "always", (value == "open").to_string())],
+        ("ime-ptt-enabled", "on" | "off") => vec![("hotkeys".into(), "ime_ptt_enabled", (value=="on").to_string())],
+        ("ime-ptt-key", _) if crate::ime_ptt::key_number(value).is_some() => line("hotkeys", "ime_ptt_key", value),
         ("key", _) if keys::to_hold(value).is_some() => line("hotkeys", "talk", value),
         _ => return None,
     })
@@ -421,6 +423,7 @@ impl Accounts {
             "acc": {"plan": chatgpt::mail().map(|m| json!({"mail": m})), "api": key(OPENAI), "deepseek": key(DEEPSEEK)},
             "lang": cfg.lang().name(),
             "rows": rows,
+            "ime_ptt": {"enabled": cfg.hotkeys.ime_ptt_enabled, "key": cfg.hotkeys.ime_ptt_key},
             "talk": {"mode": if cfg.always() { "open" } else { "key" }, "key": cfg.hotkeys.talk, "name": keys::pretty(&cfg.hotkeys.talk), "mic": mic, "mics": mics},
             "prefs": {"lines": memory::items(&self.preferences()), "most": memory::MOST, "log": Self::memory().is_ok_and(|m| m.any())},
         })

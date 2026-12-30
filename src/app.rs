@@ -17,7 +17,7 @@ pub(crate) use execution_mode::request_from_message as execution_mode_request;
 use anyhow::{Context, Result};
 use futures_util::FutureExt;
 use std::panic::AssertUnwindSafe;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -84,6 +84,7 @@ pub struct App {
     work: Mutex<Option<UnboundedSender<Ev>>>,
     mode: Mutex<execution_mode::Mode>,
     early_local_test: bool,
+    ptt_binding: AtomicU8,
     face: Mutex<Face>,
     /// The first account was connected just now, so the user is told how to begin, once the settings window is gone.
     fresh: AtomicBool,
@@ -125,6 +126,7 @@ impl App {
             "execution_requested": if mode.requested() { "execute" } else { "demo" },
             "execution_pending": mode.pending(),
             "early_local_test": self.early_local_test,
+            "ime_ptt_binding": match self.ptt_binding.load(Ordering::Acquire) { 0=>"off", 2=>"bound", 3=>"conflict", _=>"waiting" },
         })
     }
 
@@ -136,6 +138,7 @@ impl App {
         let accepted = mode.requested() == execute;
         drop(mode);
         if !changed { return accepted; }
+        crate::ime_ptt::cancel_active();
         // New input permissions are issued only after the previous session fully exits.
         self.guard(GuardEv::Halt);
         self.hide(false);
@@ -145,6 +148,7 @@ impl App {
 
     /// Opening a dedicated draft is a user action, not an instruction to the agent.
     pub fn open_draft(&self) {
+        if crate::ime_ptt::active() { return; }
         if self.guiding() || !self.running() || !self.mode.lock().unwrap().accepting() { return; }
         if crate::type_box::persistent_open() {
             self.ball.draft();
@@ -156,6 +160,20 @@ impl App {
         if listening { self.pause(true); }
         self.hide(false);
         self.ball.draft();
+    }
+
+    pub fn ptt_binding(&self, status:u8) { self.ptt_binding.store(status,Ordering::Release); }
+
+    pub fn open_ptt_draft(&self, session: Arc<crate::ime_ptt::Session>) -> bool {
+        if self.ptt_binding.load(Ordering::Acquire)!=2 || self.guiding() || !self.running() || crate::type_box::is_open() { return false; }
+        let mode = self.mode.lock().unwrap();
+        if !mode.accepting() { return false; }
+        session.bind_runner(mode.permit());
+        drop(mode);
+        let idle = { let f = self.face.lock().unwrap(); !f.mic && !f.hears && !f.listens() && f.question.is_none() && !f.bar.as_ref().is_some_and(|b| b.stop) };
+        if !idle { return false; }
+        self.hide(false);
+        self.ball.ptt_draft(session)
     }
 
     pub fn execution_permit(&self) -> Arc<AtomicBool> { self.mode.lock().unwrap().permit() }
@@ -231,10 +249,11 @@ impl App {
     /// What the mouse and keyboard hook has found out.
     pub fn guard(&self, g: GuardEv) {
         if !self.mode.lock().unwrap().accepting() && !matches!(g, GuardEv::Stop | GuardEv::Halt | GuardEv::Takeover(..) | GuardEv::Session(false)) { return; }
-        if crate::type_box::persistent_open() && matches!(g, GuardEv::Talk(_) | GuardEv::Toggle | GuardEv::Session(true)) { return; }
+        if (crate::type_box::persistent_open() || crate::ime_ptt::active()) && matches!(g, GuardEv::Talk(_) | GuardEv::Toggle | GuardEv::Session(true) | GuardEv::Front(Press::Mic)) { return; }
         let listens = self.face.lock().unwrap().listens();
         let halt = g == GuardEv::Halt;
-        if halt {
+        if halt || (crate::ime_ptt::active() && g == GuardEv::Stop) {
+            crate::ime_ptt::cancel_active();
             // to be seen before anything has come of it
             self.ball.pressed(Press::Stop);
         }
@@ -249,6 +268,7 @@ impl App {
     }
 
     pub fn pause(&self, yes: bool) {
+        if !yes && crate::ime_ptt::active() { return; }
         self.off.turn(yes);
         self.send(Ev::Guard(GuardEv::Session(!yes)));
     }
@@ -307,6 +327,9 @@ impl App {
 
     /// The settings are different from now on.
     pub fn changed(&self, now: bool) {
+        self.ptt_binding(1);
+        if crate::ime_ptt::active() { crate::ime_ptt::cancel_active(); self.ball.pressed(Press::Stop); }
+        self.refresh_tray();
         self.accounts().apply_proxy();
         let _ = self.orders.send(Order::Changed { now });
     }
@@ -316,13 +339,28 @@ impl App {
     }
 
     pub fn quit(&self) {
+        crate::ime_ptt::cancel_active();
         let _ = self.orders.send(Order::Quit);
     }
 
     fn wish(self: &Arc<Self>, w: Wish) {
         match w {
-            Wish::Line(l) if self.mode.lock().unwrap().accepting() => self.send(Ev::Typed(Typed::Line(l))),
+            Wish::Line(l) if !crate::ime_ptt::active() && self.mode.lock().unwrap().accepting() => self.send(Ev::Typed(Typed::Line(l))),
             Wish::Line(_) => {},
+            Wish::PttLine(l, session) => {
+                let idle = !self.busy();
+                // Keep the selected runner locked through the synchronous send;
+                // do not send a stale draft to a new mode/runner after restart.
+                // Read the face before taking mode (settings uses face -> mode).
+                let mode = self.mode.lock().unwrap();
+                if idle && mode.accepting() && session.belongs_to(&mode.permit()) && self.running() && session.commit() {
+                    self.send(Ev::Typed(Typed::Line(l)));
+                    self.ball.told(Front::Note(t("已提交","Submitted").into()));
+                } else {
+                    session.cancel();
+                    self.ball.told(Front::Note(t("语音草稿已取消","Voice draft canceled").into()));
+                }
+            }
             Wish::Press(Press::Menu) => self.menu(),
             Wish::Mend(x) => match x.cure() {
                 Some(Cure::Settings) => self.settings(self.accounts().page_about(x)),
@@ -505,6 +543,7 @@ pub fn start(guide: bool, early_local_test: bool) -> Result<()> {
         work: Mutex::default(),
         mode: Mutex::default(),
         early_local_test,
+        ptt_binding: AtomicU8::new(0),
         face: Mutex::default(),
         fresh: AtomicBool::new(false),
         read: Mutex::default(),

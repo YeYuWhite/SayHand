@@ -128,6 +128,8 @@ wait_screen_s = 600                # look again after waiting this long for the 
 away_s = 1800                      # disconnect after this many seconds without speech or input; 0: never. Only with GPT Live, silence costs nothing with the others
 
 [hotkeys]
+ime_ptt_enabled = false             # explicit opt-in: hold a dedicated F-key for the voice input method
+ime_ptt_key = "f24"                  # F13–F24 only; release may submit the settled draft
 draft   = "ctrl+alt+space"          # open the dedicated text draft; Ctrl+Enter sends, Shift+Enter/Enter newline, Esc cancels; empty disables
 toggle  = "ctrl+alt+shift+f9"      # start / stop the session
 confirm = "ctrl+alt+shift+enter"   # confirm an irreversible step

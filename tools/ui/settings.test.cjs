@@ -198,3 +198,24 @@ test("cancel after accepted arm ack is still explicit; a rejected disarm leaves 
   assert.equal(executionMessages(ui).length, 2);
   ui.close();
 });
+
+
+test("voice IME hold is off by default, configurable only by explicit UI changes and reflects binding", () => {
+  const initial=fixture();
+  initial.ime_ptt={enabled:false,key:"f24"};
+  initial.status.ime_ptt_binding="off";
+  const ui=mount(initial);
+  assert.equal(ui.find("ime-ptt-enable").checked,false);
+  assert.equal(ui.find("ime-ptt-key").value,"f24");
+  assert.equal(ui.find("ime-ptt-key").querySelectorAll("option").length,12);
+  assert.deepEqual(ui.messages.filter(m=>m.id?.startsWith("ime-ptt")),[]);
+  ui.click("ime-ptt-enable");
+  assert.deepEqual(ui.messages.filter(m=>m.id?.startsWith("ime-ptt")),[{do:"set",id:"ime-ptt-enabled",value:"on"}]);
+  ui.input("ime-ptt-key","f13","change");
+  assert.equal(ui.messages.filter(m=>m.id==="ime-ptt-key").at(-1).value,"f13");
+  ui.send("status",{status:{...initial.status,ime_ptt_binding:"conflict"}});
+  assert.match(ui.find("ime-ptt-status").textContent,/冲突/);
+  ui.send("status",{status:{...initial.status,ime_ptt_binding:"bound"}});
+  assert.match(ui.find("ime-ptt-status").textContent,/已绑定/);
+  ui.close();
+});

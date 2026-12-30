@@ -29,6 +29,7 @@ const QUIT: usize = 3;
 const HIDE: usize = 4;
 const DRAFT: usize = 5;
 const DRAFT_HOTKEY: i32 = 0x5348;
+const IME_PTT_HOTKEY: i32 = 0x5349;
 
 /// Numbers of the icons in the program file, see build.rs.
 pub const COLORED: u16 = 1;
@@ -41,6 +42,7 @@ struct Tray {
 }
 
 thread_local! {
+    static IME_PTT_REGISTERED: Cell<Option<u16>> = const { Cell::new(None) };
     static DRAFT_REGISTERED: Cell<Option<Shortcut>> = const { Cell::new(None) };
     static DRAFT_WARNED: Cell<bool> = const { Cell::new(false) };
     static TRAY: RefCell<Option<Tray>> = const { RefCell::new(None) };
@@ -104,6 +106,29 @@ fn refresh_draft_shortcut(h: HWND, app: &App) {
             DRAFT_WARNED.set(false);
         } else { draft_warning(app); }
     }
+}
+
+fn ptt_shortcut(k:&crate::config::Hotkeys)->Option<u16> {
+    let key=crate::ime_ptt::key_number(&k.ime_ptt_key)?;
+    for v in [&k.toggle,&k.confirm,&k.draft] {
+        if crate::keys::Combo::parse(v).ok().and_then(|c|c.main())==Some(key) {return None;}
+    }
+    if crate::keys::to_hold(&k.talk)==Some(crate::keys::Hold::Key(key)) { return None; }
+    Some(key)
+}
+fn refresh_ptt_shortcut(h:HWND, app:&App) {
+    let cfg=crate::config::Config::load(&app.accounts().0.settings(),None,None).ok();
+    let enabled=cfg.as_ref().is_some_and(|c|c.hotkeys.ime_ptt_enabled);
+    let desired=cfg.as_ref().filter(|_|enabled && app.running() && !app.guiding()).and_then(|c|ptt_shortcut(&c.hotkeys));
+    let old=IME_PTT_REGISTERED.get();
+    if old!=desired {
+        crate::ime_ptt::cancel_active();
+        if old.is_some() { let _=unsafe {UnregisterHotKey(Some(h),IME_PTT_HOTKEY)}; IME_PTT_REGISTERED.set(None); }
+        if let Some(k)=desired {
+            if unsafe { RegisterHotKey(Some(h),IME_PTT_HOTKEY,MOD_NOREPEAT,u32::from(k)) }.is_ok() { IME_PTT_REGISTERED.set(Some(k)); }
+        }
+    }
+    app.ptt_binding(if !enabled {0} else if !app.running() || app.guiding() {1} else if IME_PTT_REGISTERED.get().is_some() {2} else {3});
 }
 
 /// The icon of the program, so many pixels wide.
@@ -245,7 +270,14 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
         WM_HOTKEY if w.0 == DRAFT_HOTKEY as usize => {
             if DRAFT_REGISTERED.get().is_some() && DRAFT_REGISTERED.get() == configured_shortcut(&app).ok().flatten() { app.open_draft(); }
         }
-        LOOK => { put(h, NIM_MODIFY, app.paused()); refresh_draft_shortcut(h, &app); }
+        WM_HOTKEY if w.0 == IME_PTT_HOTKEY as usize => {
+            if let Some(k)=IME_PTT_REGISTERED.get() {
+                if crate::ime_ptt::key_down(k) && !crate::ime_ptt::active() && let Some(s)=crate::ime_ptt::Session::start(k) {
+                    if !app.open_ptt_draft(s.clone()) { s.cancel(); app.ball.told(crate::ui::Front::Note(t("输入法草稿不可用：请确认空闲且快捷键已绑定", "IME draft unavailable: check idle state and binding").into())); }
+                }
+            }
+        }
+        LOOK => { put(h, NIM_MODIFY, app.paused()); refresh_draft_shortcut(h, &app); refresh_ptt_shortcut(h,&app); }
         LEAVE => unsafe { PostQuitMessage(0) },
         // Windows shuts down and waits a few seconds for us
         WM_ENDSESSION if w.0 != 0 => app.quit(),
@@ -266,10 +298,13 @@ pub fn serve(app: Arc<App>) -> Result<()> {
         put(h, NIM_ADD, app.paused());
         app.tray_is(h.0 as isize);
         refresh_draft_shortcut(h, &app);
+        refresh_ptt_shortcut(h,&app);
         let mut m = MSG::default();
         while GetMessageW(&mut m, None, 0, 0).as_bool() {
             DispatchMessageW(&m);
         }
+        crate::ime_ptt::cancel_active();
+        if IME_PTT_REGISTERED.take().is_some() { let _ = UnregisterHotKey(Some(h),IME_PTT_HOTKEY); }
         if DRAFT_REGISTERED.take().is_some() { let _ = UnregisterHotKey(Some(h), DRAFT_HOTKEY); }
         app.tray_is(0);
         put(h, NIM_DELETE, false);
@@ -283,6 +318,14 @@ pub fn serve(app: Arc<App>) -> Result<()> {
 #[cfg(test)]
 mod draft_hotkey_tests {
     use super::*;
+    #[test]
+    fn ime_ptt_binding_validates_safe_keys_and_conflicts() {
+        let mut k=crate::config::Hotkeys::default();
+        assert!(!k.ime_ptt_enabled); assert_eq!(ptt_shortcut(&k),Some(0x87));
+        for key in ["f12","f8","space","alt+f24","bad"] { k.ime_ptt_key=key.into();assert!(ptt_shortcut(&k).is_none()); }
+        k.ime_ptt_key="f13".into(); k.talk="f13".into();assert!(ptt_shortcut(&k).is_none());
+        k.talk="f8".into();k.draft="ctrl+f13".into();assert!(ptt_shortcut(&k).is_none());
+    }
     #[test]
     fn register_only_valid_nonconflicting_chords() {
         let mut k = crate::config::Hotkeys::default();
