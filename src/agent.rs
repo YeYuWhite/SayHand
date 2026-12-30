@@ -1573,19 +1573,26 @@ impl Agent {
                 self.open_whole(&mut s);
             }
         }
-        let vision = self.vision.clone();
-        let hold = self.ledger.hold(&self.cfg.provider.model, &self.cfg.provider.tier, 0);
-        let (warm_up, whole) = (self.cfg.model.quick, self.whole());
-        if let Some(l) = self.line() {
-            l.open();
-        }
-        tokio::spawn(async move {
-            vision.warm().await;
-            // the first request after a while is about half a second slower on the server side
-            if let Some(h) = hold.filter(|_| warm_up) {
-                vision.ask(Ask::quick(Task::new(0, whole).quick_prompt(), (false, false)), h, |_, _| ()).await;
+        let whole = self.whole();
+        // An explicitly opted-in marker experiment should not make even a
+        // warm-up model request before a real final instruction. Normal F8
+        // keeps upstream connection warming unchanged; a subsequent ordinary
+        // final task can lazily open its model line in the usual request path.
+        if !self.opts.early_local_test {
+            let vision = self.vision.clone();
+            let hold = self.ledger.hold(&self.cfg.provider.model, &self.cfg.provider.tier, 0);
+            let warm_up = self.cfg.model.quick;
+            if let Some(l) = self.line() {
+                l.open();
             }
-        });
+            tokio::spawn(async move {
+                vision.warm().await;
+                // the first request after a while is about half a second slower on the server side
+                if let Some(h) = hold.filter(|_| warm_up) {
+                    vision.ask(Ask::quick(Task::new(0, whole).quick_prompt(), (false, false)), h, |_, _| ()).await;
+                }
+            });
+        }
         self.session = Some(s);
         self.last_voice = Instant::now();
         self.log.ev("session_open", json!({}));
