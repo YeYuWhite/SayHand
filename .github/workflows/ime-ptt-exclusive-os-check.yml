@@ -1,0 +1,21 @@
+name: Exclusive held-key OS contract
+on:
+  push:
+    branches: [fix/ime-ptt-exclusive-trigger]
+    paths:
+      - tools/ime_ptt_exclusive_smoke.py
+      - .github/workflows/ime-ptt-exclusive-os-check.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  real-windows-input:
+    runs-on: windows-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Real isolated exclusive F24 and Ctrl+Win key contract
+        run: python tools/ime_ptt_exclusive_smoke.py
