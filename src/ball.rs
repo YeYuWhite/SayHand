@@ -188,7 +188,7 @@ impl State {
                 };
                 let note = if self.ptt.is_some() {
                     if self.preview.ptt_waiting() { format!("{} · {}", t("等整理", "Settling"), phase.chars) }
-                    else if let Some((_focus, injection)) = self.preview.ptt_timing() { format!("{} · {injection}ms", if injection>180 { t("已发键·或截首音", "Keys sent · late") } else { t("已发键·等听写", "Keys sent · wait") }) }
+                    else if let Some((_focus, _paint, injection)) = self.preview.ptt_timing() { format!("{} · {injection}ms", if injection>180 { t("已发键·或截首音", "Keys sent · late") } else { t("已发键·等听写", "Keys sent · wait") }) }
                     else { t("待聚焦", "Focusing").into() }
                 } else if self.dedicated && !self.preview.focused() { format!("{} · {}", t("待聚焦", "Focus needed"), phase.chars) } else if self.dedicated { format!("{note} · Ctrl+↵") } else { note };
                 return Some(Look { typing: self.typing, note, mic: !self.dedicated && !f.typed_only && !f.mic, ..Look::ball(Pose::Rest) });
@@ -1210,10 +1210,10 @@ impl Stage {
                     use type_box::DraftEvent;
                     let timing = self.state.preview.ptt_timing();
                     let note = match &event {
-                        DraftEvent::PttStarted(focus,send) => Some(format!("{} · {} {focus}ms · {} {send}ms", t("已发键 2/2，等听写", "Keys sent 2/2; waiting for dictation"), t("聚焦", "Focus"), t("送入", "Sent"))),
-                        DraftEvent::PttFailed(..) => failed.clone(),
-                        DraftEvent::PttWaiting => Some(timing.map_or_else(|| t("已松键，等整理", "Released; settling").into(), |(_,sent)| format!("{} · {sent}ms", t("已发键 2/2，等整理", "Keys sent 2/2; settling")))),
-                        DraftEvent::Canceled => Some(timing.map_or_else(|| t("语音草稿已取消", "Voice draft canceled").into(), |(_,sent)| format!("{} · {sent}ms", t("已发键 2/2，未收到稳定文字或已取消", "Keys sent 2/2; no stable text or canceled")))),
+                        DraftEvent::PttStarted(focus,paint,send) => Some(format!("{} · {} {focus}ms · {} {paint}ms · {} {send}ms", t("已发键 2/2，等听写", "Keys sent 2/2; waiting for dictation"), t("聚焦", "Focus"), t("绘制", "Paint"), t("送入", "Sent"))),
+                        DraftEvent::PttFailed(..) => failed.clone().map(|message| timing.map_or(message.clone(), |(focus,paint,sent)| format!("{} · {} {focus}ms · {} {paint}ms · {} {sent}ms",message,t("聚焦","Focus"),t("绘制","Paint"),t("送入","Sent")))),
+                        DraftEvent::PttWaiting => Some(timing.map_or_else(|| t("已松键，等整理", "Released; settling").into(), |(focus,paint,sent)| format!("{} · {} {focus}ms · {} {paint}ms · {} {sent}ms", t("已发键 2/2，等整理", "Keys sent 2/2; settling"),t("聚焦","Focus"),t("绘制","Paint"),t("送入","Sent")))),
+                        DraftEvent::Canceled => Some(timing.map_or_else(|| t("语音草稿已取消", "Voice draft canceled").into(), |(focus,paint,sent)| format!("{} · {} {focus}ms · {} {paint}ms · {} {sent}ms", t("已发键 2/2，未收到稳定文字或已取消", "Keys sent 2/2; no stable text or canceled"),t("聚焦","Focus"),t("绘制","Paint"),t("送入","Sent")))),
                         DraftEvent::Submitted(_) => Some(t("文字已稳定，等待提交", "Text settled; waiting to submit").into()),
                         _ => None,
                     };

@@ -129,6 +129,6 @@ jobs:
           Get-FileHash preview/sayhand.exe -Algorithm SHA256
       - uses: actions/upload-artifact@v4
         with:
-          name: SayHand-v0.3.0-IME-PTT-Exclusive-Windows-x64
+          name: SayHand-v0.3.0-IME-PTT-Visible-Windows-x64
           path: preview/
           retention-days: 7

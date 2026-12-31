@@ -72,6 +72,8 @@ pub fn menu_at(x: i32, y: i32) -> bool {
 /// The strip needs this long until there is room for the first letters.
 const APPEARS_MS: u32 = 110;
 const APPEAR: usize = 1;
+// After the first real native EDIT paint, give the message queue another turn.
+const PTT_AFTER_PAINT: std::time::Duration = std::time::Duration::from_millis(25);
 /// So much of the short field may be used before it gets long, and so little of it has to be left before it gets short again.
 const FULL: f32 = 0.67;
 const EMPTY: f32 = 0.45;
@@ -122,6 +124,10 @@ struct Inner {
     draft: RefCell<DraftState>,
     ptt: Option<Arc<PttSession>>,
     revision: Cell<u64>,
+    // PTT alone gates sending on the successful opacity transition and native paint.
+    appeared: Cell<bool>,
+    appearance_failed: Cell<bool>,
+    first_paint: Cell<Option<(std::time::Instant,u64)>>,
 }
 
 impl Inner {
@@ -186,7 +192,18 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             }
             WM_TIMER if w.0 == APPEAR => {
                 let _ = KillTimer(Some(h), APPEAR);
-                let _ = SetLayeredWindowAttributes(h, COLORREF(0), 255, LWA_ALPHA);
+                let shown=SetLayeredWindowAttributes(h, COLORREF(0), 255, LWA_ALPHA).is_ok();
+                if let Some(i)=inner() && i.ptt.is_some() {
+                    let visible=shown && ptt_visible(h,i.edit);
+                    i.appeared.set(visible);
+                    i.appearance_failed.set(!visible);
+                    if visible {
+                        // A true invalid region is necessary: a synthetic WM_PAINT
+                        // without damage cannot satisfy the gate.
+                        let _=InvalidateRect(Some(i.edit),None,true);
+                        let _=UpdateWindow(i.edit);
+                    }
+                }
                 LRESULT(0)
             }
             WM_ACTIVATE if inner().is_some_and(|i| i.persistent.get()) => {
@@ -239,6 +256,10 @@ unsafe extern "system" fn edit_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
             }
             _ => {}
         }
+        // Sample damage before the native procedure validates it. The first
+        // qualifying paint is recorded only after the native field was drawn.
+        let damaged=m==WM_PAINT && inner().is_some_and(|i|i.ptt.is_some() && i.appeared.get())
+            && GetUpdateRect(h,None,false).as_bool();
         let r = CallWindowProcW(USUAL.get(), h, m, w, l);
         if m == WM_IME_ENDCOMPOSITION {
             // Suppress any synchronous EN_CHANGE until the native EDIT has handled END.
@@ -268,6 +289,10 @@ unsafe extern "system" fn edit_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
             SelectObject(dc, before);
             ReleaseDC(Some(h), dc);
             let _ = ShowCaret(Some(h));
+        }
+        if damaged && let Some(i)=inner() && i.ptt.is_some() && i.appeared.get()
+            && i.first_paint.get().is_none() && ptt_visible(GetAncestor(h,GA_ROOT),h) {
+            i.first_paint.set(Some((std::time::Instant::now(),i.ptt.as_ref().unwrap().age().as_millis() as u64)));
         }
         r
     }
@@ -503,7 +528,7 @@ unsafe fn make((x, y): (i32, i32), sizes: Sizes, font: f32, hint: Vec<u16>, on: 
         SendMessageW(edit, WM_SETFONT, Some(WPARAM(letters.0 as usize)), Some(LPARAM(0)));
         let usual = SetWindowLongPtrW(edit, GWLP_WNDPROC, edit_proc as *const () as isize);
         USUAL.set(std::mem::transmute::<isize, WNDPROC>(usual));
-        let i = Rc::new(Inner { edit, letters, hint, sizes, on, drafts, persistent: Cell::new(persistent), draft: RefCell::default(), ptt, revision: Cell::new(0) });
+        let i = Rc::new(Inner { edit, letters, hint, sizes, on, drafts, persistent: Cell::new(persistent), draft: RefCell::default(), ptt, revision: Cell::new(0), appeared: Cell::new(false), appearance_failed: Cell::new(false), first_paint: Cell::new(None) });
         ROOM.set(Room { long: false, rows: 1, row });
         place(&i, ROOM.get());
         INNER.set(Some(i));
@@ -540,7 +565,15 @@ fn ptt_focused(parent: HWND, edit: HWND) -> bool {
     unsafe { GetForegroundWindow() == parent && GetFocus() == edit }
 }
 
-enum StartFailure { Focus, Released, Modifiers, Send(usize) }
+fn ptt_visible(parent:HWND,edit:HWND)->bool {
+    unsafe {
+        let mut alpha=0u8;
+        IsWindowVisible(parent).as_bool() && IsWindowVisible(edit).as_bool() &&
+            GetLayeredWindowAttributes(parent,None,Some(&mut alpha),None).is_ok() && alpha==255
+    }
+}
+
+enum StartFailure { Focus, Released, Modifiers, NotVisible, Send(usize) }
 fn start_injection(parent:isize,field:isize,editor_thread:u32,session:&PttSession)->Result<InjectedChord,StartFailure> {
     let focused=|| unsafe {
         let mut info=GUITHREADINFO {cbSize:std::mem::size_of::<GUITHREADINFO>() as u32,..Default::default()};
@@ -550,9 +583,11 @@ fn start_injection(parent:isize,field:isize,editor_thread:u32,session:&PttSessio
     };
     if !session.pending() || session.trigger_state()!=Some(true) {return Err(StartFailure::Released);}
     if !focused(){return Err(StartFailure::Focus);}
+    if !ptt_visible(HWND(parent as *mut _),HWND(field as *mut _)){return Err(StartFailure::NotVisible);}
     if !crate::ime_ptt::modifiers_clear(){return Err(StartFailure::Modifiers);}
     if !session.pending() || session.trigger_state()!=Some(true) {return Err(StartFailure::Released);}
     if !focused(){return Err(StartFailure::Focus);}
+    if !ptt_visible(HWND(parent as *mut _),HWND(field as *mut _)){return Err(StartFailure::NotVisible);}
     InjectedChord::start(false).map_err(StartFailure::Send)
 }
 
@@ -585,6 +620,7 @@ unsafe fn serve(edit: HWND, chord: &mut Option<InjectedChord>, focus_ms: u64) ->
                                         StartFailure::Focus => ("聚焦失败","Focus failed",None),
                                         StartFailure::Released => ("触发键已松开·需长按","Trigger released · hold key",None),
                                         StartFailure::Modifiers => ("修饰键占用","Modifier held",None),
+                                        StartFailure::NotVisible => ("输入框未显示","Editor not visible",None),
                                         StartFailure::Send(n) => ("快捷键送入失败","Shortcut send failed",Some(n)),
                                     };
                                     i.observe(|_| Some(DraftEvent::PttFailed(zh,en,ptt.age().as_millis() as u64,count)));
@@ -596,14 +632,29 @@ unsafe fn serve(edit: HWND, chord: &mut Option<InjectedChord>, focus_ms: u64) ->
                             pending_injection=None;
                         } else {
                         let reason = if !focused { Some(("聚焦失败","Focus failed")) }
+                            else if i.appearance_failed.get() { Some(("输入框显示失败","Editor appearance failed")) }
                             else if !ptt_down(ptt) { Some(("触发键已松开·需长按","Trigger released · hold key")) }
-                            else if !ptt.pending() { Some(("启动已取消","Start canceled")) }
+                            else if !ptt.pending() {
+                                if !i.appeared.get() { Some(("等待显示超时","Editor appearance timed out")) }
+                                else if i.first_paint.get().is_none() { Some(("等待绘制超时","Editor paint timed out")) }
+                                else { Some(("启动已取消","Start canceled")) }
+                            }
                             else if !ptt_modifiers_clear() { Some(("修饰键占用","Modifier held")) }
                             else if !ptt_focused(h,edit) { Some(("聚焦失败","Focus failed")) }
                             else { None };
                         if let Some((zh,en)) = reason {
                             i.observe(|_| Some(DraftEvent::PttFailed(zh,en,ptt.age().as_millis() as u64,None)));
                             ptt.cancel(); return None;
+                        }
+                        // The ordinary 110ms appearance animation is untouched.
+                        // A real paint, not a sleep or a visibility style alone,
+                        // authorizes this PTT; check it before spawning the worker.
+                        if !i.appeared.get() || i.first_paint.get().is_none_or(|(paint,_)|paint.elapsed()<PTT_AFTER_PAINT) {
+                            continue;
+                        }
+                        if !ptt_visible(h,edit) {
+                            i.observe(|_| Some(DraftEvent::PttFailed("输入框未显示","Editor not visible",ptt.age().as_millis() as u64,None)));
+                            ptt.cancel();return None;
                         }
                         let (tx,rx)=std::sync::mpsc::channel();
                         let (parent,field,editor_thread)=(h.0 as isize,edit.0 as isize,GetCurrentThreadId());
@@ -621,13 +672,14 @@ unsafe fn serve(edit: HWND, chord: &mut Option<InjectedChord>, focus_ms: u64) ->
                         continue;
                         }
                         let still_focused=ptt_focused(h,edit);
-                        if !ptt_down(ptt) || !ptt.ready(h.0 as usize,still_focused) || SetTimer(Some(h),PTT_TICK,20,None)==0 {
+                        if !ptt_visible(h,edit) || !ptt_down(ptt) || !ptt.ready(h.0 as usize,still_focused) || SetTimer(Some(h),PTT_TICK,20,None)==0 {
                             let (zh,en)=if !still_focused { ("发键后失焦","Focus lost after send") } else { ("发键后取消","Canceled after send") };
                             i.observe(|_| Some(DraftEvent::PttFailed(zh,en,inject_ms,Some(2))));
                             ptt.cancel(); return None;
                         }
-                        println!("IME PTT: focus={focus_ms}ms, shortcut={inject_ms}ms, inserted=2/2");
-                        i.observe(|_| Some(DraftEvent::PttStarted(focus_ms,inject_ms)));
+                        let paint_ms=i.first_paint.get().expect("PTT paint gate").1;
+                        println!("IME PTT: focus={focus_ms}ms, paint={paint_ms}ms, shortcut={inject_ms}ms, inserted=2/2");
+                        i.observe(|_| Some(DraftEvent::PttStarted(focus_ms,paint_ms,inject_ms)));
                         last_tick=std::time::Instant::now();
                         continue;
                     }
@@ -823,12 +875,30 @@ mod tests {
             let desktop_name=|d:HDESK| { let mut n=[0u16;64]; GetUserObjectInformationW(HANDLE(d.0),UOI_NAME,Some(n.as_mut_ptr().cast()),128,None).unwrap(); String::from_utf16_lossy(&n[..n.iter().position(|&x|x==0).unwrap_or(n.len())]) };
             assert_eq!(desktop_name(actual),desktop_name(desktop)); assert_ne!(desktop_name(actual),"Default");
             let h=HWND(field.window as *mut _); let e=FindWindowExW(Some(h),None,w!("EDIT"),None).unwrap();
+            // Even a native message sent early does not bypass the opacity gate.
+            if session.age()<Duration::from_millis(80) {
+                SendMessageW(e,WM_PAINT,None,None);
+                let mut alpha=255u8;
+                GetLayeredWindowAttributes(h,None,Some(&mut alpha),None).unwrap();
+                if session.age()<Duration::from_millis(90) {
+                    assert_eq!(alpha,0);
+                    assert!(session.ready_hwnd().is_none(),"transparent window must not send");
+                }
+            }
             let deadline=Instant::now()+Duration::from_secs(2);
             while session.ready_hwnd().is_none() && Instant::now()<deadline { std::thread::sleep(Duration::from_millis(10)); }
             assert_eq!(session.ready_hwnd(),Some(h.0 as usize));
             let until=Instant::now()+Duration::from_secs(2);
             loop { match rx.recv_timeout(until.saturating_duration_since(Instant::now())).unwrap() {
-                DraftEvent::PttStarted(focus,send) => {assert!(send >= focus+30,"IME focus should get a message pump turn");break;},
+                DraftEvent::PttStarted(focus,paint,send) => {
+                    assert!(paint>=focus && paint>=100,"native EDIT paint must follow appearance/focus, paint={paint} focus={focus}");
+                    assert!(send>=paint+25,"must pump at least 25ms after real paint, send={send} paint={paint}");
+                    assert!(ptt_visible(h,e));
+                    let mut alpha=0u8;
+                    GetLayeredWindowAttributes(h,None,Some(&mut alpha),None).unwrap();
+                    assert_eq!(alpha,255,"PTT cannot have started while transparent");
+                    break;
+                },
                 DraftEvent::PttFailed(..) | DraftEvent::Canceled => panic!("successful focus should start"),
                 _=>{}
             }}
