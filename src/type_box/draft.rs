@@ -7,6 +7,7 @@ pub enum DraftEvent {
     Focus(bool),
     PttWaiting,
     PttStarted(u64,u64),
+    PttFailed(&'static str, &'static str, u64, Option<usize>),
     Submitted(String),
     Canceled,
 }

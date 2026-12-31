@@ -217,5 +217,10 @@ test("voice IME hold is off by default, configurable only by explicit UI changes
   assert.match(ui.find("ime-ptt-status").textContent,/冲突/);
   ui.send("status",{status:{...initial.status,ime_ptt_binding:"bound"}});
   assert.match(ui.find("ime-ptt-status").textContent,/已绑定/);
+  assert.match(ui.find("ime-ptt-last").textContent,/尚未测试/);
+  ui.send("status",{status:{...initial.status,ime_ptt_binding:"bound",ime_ptt_last:"已发键 2/2，等听写 · 52ms"}});
+  assert.match(ui.find("ime-ptt-last").textContent,/2\/2.*52ms/);
+  ui.send("status",{status:{...initial.status,ime_ptt_binding:"bound",ime_ptt_last:"发键后焦点丢失 2/2 · 54ms"}});
+  assert.match(ui.find("ime-ptt-last").textContent,/焦点丢失/);
   ui.close();
 });

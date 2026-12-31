@@ -188,7 +188,7 @@ impl State {
                 };
                 let note = if self.ptt.is_some() {
                     if self.preview.ptt_waiting() { format!("{} · {}", t("等整理", "Settling"), phase.chars) }
-                    else if let Some((_focus, injection)) = self.preview.ptt_timing() { format!("{} · {injection}ms", if injection>180 { t("首音或截", "Late start") } else { t("正在说", "Speaking") }) }
+                    else if let Some((_focus, injection)) = self.preview.ptt_timing() { format!("{} · {injection}ms", if injection>180 { t("已发键·或截首音", "Keys sent · late") } else { t("已发键·等听写", "Keys sent · wait") }) }
                     else { t("待聚焦", "Focusing").into() }
                 } else if self.dedicated && !self.preview.focused() { format!("{} · {}", t("待聚焦", "Focus needed"), phase.chars) } else if self.dedicated { format!("{note} · Ctrl+↵") } else { note };
                 return Some(Look { typing: self.typing, note, mic: !self.dedicated && !f.typed_only && !f.mic, ..Look::ball(Pose::Rest) });
@@ -1151,7 +1151,7 @@ impl Stage {
             Cmd::OpenPtt(session) => {
                 let f = &self.state.face;
                 if !session.pending() || self.state.typing.is_some() || self.state.engine != Engine::On || f.mic || f.hears || f.listens() || f.question.is_some() || f.bar.as_ref().is_some_and(|b| b.stop) { session.cancel(); }
-                else { self.type_now(true, Some(session)); }
+                else { crate::ime_ptt::record_diagnostic(t("正在聚焦专用输入框", "Focusing dedicated input").into()); self.type_now(true, Some(session)); }
             }
             Cmd::Pressed(Press::Field) => {
                 if let Some(b) = &self.typing {
@@ -1199,9 +1199,29 @@ impl Stage {
                 }
             }
             Cmd::Draft(id, event) => {
+                let failed = match &event {
+                    type_box::DraftEvent::PttFailed(zh,en,ms,count) => Some(match count {
+                        Some(n) => format!("{} {n}/2 · {ms}ms",t(zh,en)),
+                        None => format!("{} · {ms}ms",t(zh,en)),
+                    }),
+                    _ => None,
+                };
+                if self.state.ptt.is_some() && self.state.preview.accepts(id) {
+                    use type_box::DraftEvent;
+                    let timing = self.state.preview.ptt_timing();
+                    let note = match &event {
+                        DraftEvent::PttStarted(focus,send) => Some(format!("{} · {} {focus}ms · {} {send}ms", t("已发键 2/2，等听写", "Keys sent 2/2; waiting for dictation"), t("聚焦", "Focus"), t("送入", "Sent"))),
+                        DraftEvent::PttFailed(..) => failed.clone(),
+                        DraftEvent::PttWaiting => Some(timing.map_or_else(|| t("已松键，等整理", "Released; settling").into(), |(_,sent)| format!("{} · {sent}ms", t("已发键 2/2，等整理", "Keys sent 2/2; settling")))),
+                        DraftEvent::Canceled => Some(timing.map_or_else(|| t("语音草稿已取消", "Voice draft canceled").into(), |(_,sent)| format!("{} · {sent}ms", t("已发键 2/2，未收到稳定文字或已取消", "Keys sent 2/2; no stable text or canceled")))),
+                        DraftEvent::Submitted(_) => Some(t("文字已稳定，等待提交", "Text settled; waiting to submit").into()),
+                        _ => None,
+                    };
+                    if let Some(note) = note { crate::ime_ptt::record_diagnostic(note); }
+                }
                 match self.state.preview.receive(id, event) {
                     Outcome::Ignore | Outcome::Update => {}
-                    Outcome::Close => { let ptt = self.state.ptt.is_some(); self.stop_typing(); if ptt { self.state.note = Some((t("语音草稿已取消", "Voice draft canceled").into(), now)); } },
+                    Outcome::Close => { let ptt = self.state.ptt.is_some(); self.stop_typing(); if ptt { self.state.note = Some((failed.unwrap_or_else(|| t("语音草稿已取消", "Voice draft canceled").into()), now)); } },
                     Outcome::Submit(line) => {
                         let ptt = self.state.ptt.take();
                         self.stop_typing();

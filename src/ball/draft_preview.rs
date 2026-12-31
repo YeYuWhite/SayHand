@@ -96,7 +96,7 @@ impl Preview {
                     Outcome::Submit(text)
                 }
             }
-            DraftEvent::Canceled => {
+            DraftEvent::Canceled | DraftEvent::PttFailed(..) => {
                 self.close();
                 Outcome::Close
             }

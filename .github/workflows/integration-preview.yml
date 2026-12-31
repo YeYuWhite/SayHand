@@ -1,7 +1,7 @@
 name: SayHand Windows integration preview
 on:
   push:
-    branches: [feat/ime-ptt-single]
+    branches: [fix/ime-ptt-wetype-shortcut]
   workflow_dispatch:
 permissions:
   contents: read
@@ -125,6 +125,6 @@ jobs:
           Get-FileHash preview/sayhand.exe -Algorithm SHA256
       - uses: actions/upload-artifact@v4
         with:
-          name: SayHand-v0.3.0-IME-PTT-Windows-x64
+          name: SayHand-v0.3.0-IME-PTT-WeTypeFix-Windows-x64
           path: preview/
           retention-days: 7

@@ -419,6 +419,7 @@ fn open_impl(at: (i32, i32), sizes: Sizes, font: f32, hint: &str, on: impl Fn(Sa
         let _ = tx.send(ok);
         let (Ok(hwnd), Some(i)) = (made, inner()) else { if let Some(r) = ptt { r.cancel(); } return };
         let mut chord = None;
+        let mut focus_ms = 0;
         let line = unsafe {
             if let Some(r) = &i.ptt {
                 if r.pending() && ptt_down(r.key) {
@@ -426,26 +427,25 @@ fn open_impl(at: (i32, i32), sizes: Sizes, font: f32, hint: &str, on: impl Fn(Sa
                     if GetForegroundWindow() == hwnd { let _ = SetFocus(Some(i.edit)); }
                 }
                 let focused = ptt_focused(hwnd, i.edit);
-                let focus_ms=r.age().as_millis() as u64;
+                focus_ms=r.age().as_millis() as u64;
                 i.observe(|_| Some(DraftEvent::Focus(focused)));
-                // No input injection before actual focus or after an early release.
-                // All modifiers must be physically clear before we own the chord.
-                let simulated = cfg!(test);
-                if focused && r.pending() && ptt_down(r.key) && ptt_modifiers_clear() && ptt_focused(hwnd,i.edit) {
-                    chord = InjectedChord::start(simulated);
-                }
-                let inject_ms=r.age().as_millis() as u64;
-                if chord.is_none() || !r.ready(hwnd.0 as usize, ptt_focused(hwnd,i.edit)) || SetTimer(Some(hwnd), PTT_TICK, 20, None) == 0 { r.cancel(); }
-                else {
-                    println!("IME PTT: focus={focus_ms}ms, shortcut={inject_ms}ms");
-                    i.observe(|_| Some(DraftEvent::PttStarted(focus_ms,inject_ms)));
+                // Give the native EDIT message pump a short turn to process focus
+                // and IME context activation before sending the same batch as RustMote.
+                let reason = if !focused { Some(("聚焦失败","Focus failed")) }
+                    else if !ptt_down(r.key) { Some(("触发键已松开·需长按","Trigger released · hold key")) }
+                    else if !r.pending() { Some(("启动已取消","Start canceled")) }
+                    else if SetTimer(Some(hwnd), PTT_TICK, 40, None) == 0 { Some(("计时器失败","Timer failed")) }
+                    else { None };
+                if let Some((zh,en)) = reason {
+                    i.observe(|_| Some(DraftEvent::PttFailed(zh,en,focus_ms,None)));
+                    r.cancel();
                 }
             } else if persistent {
                 let _ = SetForegroundWindow(hwnd);
                 if GetForegroundWindow() == hwnd { let _ = SetFocus(Some(i.edit)); }
                 i.observe(|_| Some(DraftEvent::Focus(GetForegroundWindow() == hwnd)));
             } else { focus(hwnd, i.edit); }
-            if i.ptt.as_ref().is_some_and(|r| r.cancelled()) { None } else { serve(i.edit, &mut chord) }
+            if i.ptt.as_ref().is_some_and(|r| r.cancelled()) { None } else { serve(i.edit, &mut chord, focus_ms) }
         };
         // Release only our successfully injected keys, before restoring old focus.
         drop(chord.take());
@@ -534,7 +534,7 @@ fn ptt_focused(parent: HWND, edit: HWND) -> bool {
 }
 
 /// Until Enter or Esc is pressed, or the window is told to go. Enter together with Shift begins a new line.
-unsafe fn serve(edit: HWND, chord: &mut Option<InjectedChord>) -> Option<String> {
+unsafe fn serve(edit: HWND, chord: &mut Option<InjectedChord>, focus_ms: u64) -> Option<String> {
     let mut m = MSG::default();
     let mut settle = Settle::default();
     let mut waiting = false;
@@ -549,7 +549,41 @@ unsafe fn serve(edit: HWND, chord: &mut Option<InjectedChord>) -> Option<String>
                     // text is read. A lost focus cancels automation rather than guessing.
                     let focused = ptt_focused(h, edit);
                     let now = std::time::Instant::now();
-                    if !focused || now.duration_since(last_tick) > std::time::Duration::from_secs(1) || (!ptt.ending() && ptt.age() >= crate::ime_ptt::HOLD_LIMIT) {
+                    if chord.is_none() && !ptt.ending() {
+                        let reason = if !focused { Some(("聚焦失败","Focus failed")) }
+                            else if !ptt_down(ptt.key) { Some(("触发键已松开·需长按","Trigger released · hold key")) }
+                            else if !ptt.pending() { Some(("启动已取消","Start canceled")) }
+                            else if !ptt_modifiers_clear() { Some(("修饰键占用","Modifier held")) }
+                            else if !ptt_focused(h,edit) { Some(("聚焦失败","Focus failed")) }
+                            else { None };
+                        if let Some((zh,en)) = reason {
+                            i.observe(|_| Some(DraftEvent::PttFailed(zh,en,ptt.age().as_millis() as u64,None)));
+                            ptt.cancel(); return None;
+                        }
+                        match InjectedChord::start(cfg!(test)) {
+                            Ok(c) => *chord = Some(c),
+                            Err(count) => {
+                                i.observe(|_| Some(DraftEvent::PttFailed("快捷键送入失败","Shortcut send failed",ptt.age().as_millis() as u64,Some(count))));
+                                ptt.cancel(); return None;
+                            }
+                        }
+                        let inject_ms=ptt.age().as_millis() as u64;
+                        let still_focused=ptt_focused(h,edit);
+                        if !ptt.ready(h.0 as usize,still_focused) || SetTimer(Some(h),PTT_TICK,20,None)==0 {
+                            let (zh,en)=if !still_focused { ("发键后失焦","Focus lost after send") } else { ("发键后取消","Canceled after send") };
+                            i.observe(|_| Some(DraftEvent::PttFailed(zh,en,inject_ms,Some(2))));
+                            ptt.cancel(); return None;
+                        }
+                        println!("IME PTT: focus={focus_ms}ms, shortcut={inject_ms}ms, inserted=2/2");
+                        i.observe(|_| Some(DraftEvent::PttStarted(focus_ms,inject_ms)));
+                        last_tick=std::time::Instant::now();
+                        continue;
+                    }
+                    if !focused {
+                        i.observe(|_| Some(DraftEvent::PttFailed("听写阶段失焦","Focus lost during dictation",ptt.age().as_millis() as u64,Some(2))));
+                        ptt.cancel(); return None;
+                    }
+                    if now.duration_since(last_tick) > std::time::Duration::from_secs(1) || (!ptt.ending() && ptt.age() >= crate::ime_ptt::HOLD_LIMIT) {
                         ptt.cancel(); return None;
                     }
                     last_tick = now;
@@ -713,7 +747,14 @@ mod tests {
             };
             let (denied,field,rx,_,_)=start(false,true);
             let until=Instant::now()+Duration::from_secs(3);
-            loop { if matches!(rx.recv_timeout(until.saturating_duration_since(Instant::now())).unwrap(),DraftEvent::Canceled) {break;} }
+            let mut failed=false;
+            loop { match rx.recv_timeout(until.saturating_duration_since(Instant::now())).unwrap() {
+                DraftEvent::PttFailed("聚焦失败",_,_,None) => failed=true,
+                DraftEvent::PttStarted(..) | DraftEvent::Submitted(_) => panic!("focus failure must not inject"),
+                DraftEvent::Canceled => break,
+                _=>{}
+            }}
+            assert!(failed);
             assert!(denied.cancelled() && denied.ready_hwnd().is_none());
             drop(field);
             let (short,field,rx,_,_)=start(true,false);
@@ -732,6 +773,12 @@ mod tests {
             let deadline=Instant::now()+Duration::from_secs(2);
             while session.ready_hwnd().is_none() && Instant::now()<deadline { std::thread::sleep(Duration::from_millis(10)); }
             assert_eq!(session.ready_hwnd(),Some(h.0 as usize));
+            let until=Instant::now()+Duration::from_secs(2);
+            loop { match rx.recv_timeout(until.saturating_duration_since(Instant::now())).unwrap() {
+                DraftEvent::PttStarted(focus,send) => {assert!(send >= focus+30,"IME focus should get a message pump turn");break;},
+                DraftEvent::PttFailed(..) | DraftEvent::Canceled => panic!("successful focus should start"),
+                _=>{}
+            }}
             SendMessageW(e,WM_SETTEXT,None,Some(LPARAM(w!("草稿").0 as isize)));
             held.store(false,Ordering::Release);
             SendMessageW(e,WM_IME_STARTCOMPOSITION,None,None);

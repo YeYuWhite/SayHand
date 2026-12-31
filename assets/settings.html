@@ -256,6 +256,7 @@ const WORDS = {
   executionWarning: "实际执行可控制键盘和鼠标；连续按两次 Esc 紧急停止。",
   imePttTitle: "输入法按住说话", imePttEnable: "启用", imePttKey: "触发键",
   imePttOff: "已关闭", imePttWaiting: "等待注册", imePttBound: "已绑定", imePttConflict: "快捷键冲突或不可用",
+  imePttLast: "最近一次", imePttNoTest: "尚未测试",
   imePttHelp: "默认 F24。启用后任意来源的绑定键都可触发；无法确认是否来自遥控器。按住打开专用框并触发微信输入法 Ctrl+Win，松开等整理后提交。遥控器断开造成的松键也可能提交已有稳定文字。先用演示模式验收，Esc 可取消。",
     plan: "ChatGPT 订阅", next: "继续", skip: "跳过", start: "开始", back: "返回", cancel: "取消",
     connect: "连接", connecting: "正在连接…", connected: "已连接", getKey: "获取 API Key", paste: "粘贴", privacy: "隐私", browser: "在浏览器中继续", best: "推荐", usage: "管理用量", swap: "更换", cut: "断开连接", out: "退出登录",
@@ -275,6 +276,7 @@ const WORDS = {
   executionWarning: "Real execution can control your keyboard and mouse. Press Esc twice to stop immediately.",
   imePttTitle: "Hold to speak with IME", imePttEnable: "Enable", imePttKey: "Trigger key",
   imePttOff: "Off", imePttWaiting: "Waiting for registration", imePttBound: "Registered", imePttConflict: "Shortcut conflict or unavailable",
+  imePttLast: "Last attempt", imePttNoTest: "Not tested yet",
   imePttHelp: "Default F24. When enabled, the chosen key from any source can trigger this; the remote's identity is not verified. Hold to open the draft and trigger WeType Ctrl+Win; release to submit after settling. A remote disconnect may look like a release and submit existing stable text. Test in demo mode first; Esc cancels.",
     plan: "ChatGPT plan", next: "Continue", skip: "Skip", start: "Start", back: "Back", cancel: "Cancel",
     connect: "Connect", connecting: "Connecting…", connected: "Connected", getKey: "Get an API key", paste: "Paste", privacy: "Privacy", browser: "Continue in your browser", best: "Recommended", usage: "Manage usage", swap: "Change", cut: "Disconnect", out: "Sign out",
@@ -747,9 +749,12 @@ function imePttStatus() {
   const x = state?.status?.ime_ptt_binding;
   return w(x === "bound" ? "imePttBound" : x === "conflict" ? "imePttConflict" : x === "waiting" ? "imePttWaiting" : "imePttOff");
 }
+function imePttLast() { return `${w("imePttLast")}：${state?.status?.ime_ptt_last || w("imePttNoTest")}`; }
 function renderImePtt() {
   const label = document.getElementById("ime-ptt-status");
   if (label) { label.textContent = imePttStatus(); label.dataset.binding = state?.status?.ime_ptt_binding || "off"; }
+  const last = document.getElementById("ime-ptt-last");
+  if (last) last.textContent = imePttLast();
 }
 function imePttCard() {
   const cfg = state?.ime_ptt || { enabled: false, key: "f24" };
@@ -760,6 +765,7 @@ function imePttCard() {
     el("div", { class: "row" }, el("label", { for:"ime-ptt-key",class:"fill" },w("imePttKey")),
       el("select", { id:"ime-ptt-key", onchange:e=>tell("set",{id:"ime-ptt-key",value:e.target.value}) },
         Array.from({length:12},(_,i)=>{const key="f"+(i+13);return el("option",{value:key,selected:key===cfg.key},key.toUpperCase());}))),
+    el("p", { id: "ime-ptt-last", class: "execution-help", role: "status", "aria-live": "polite" }, imePttLast()),
     el("p", { class: "execution-warning" }, w("imePttHelp")));
 }
 

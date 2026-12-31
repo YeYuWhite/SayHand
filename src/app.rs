@@ -127,6 +127,7 @@ impl App {
             "execution_pending": mode.pending(),
             "early_local_test": self.early_local_test,
             "ime_ptt_binding": match self.ptt_binding.load(Ordering::Acquire) { 0=>"off", 2=>"bound", 3=>"conflict", _=>"waiting" },
+            "ime_ptt_last": crate::ime_ptt::last_diagnostic(),
         })
     }
 
@@ -355,9 +356,11 @@ impl App {
                 let mode = self.mode.lock().unwrap();
                 if idle && mode.accepting() && session.belongs_to(&mode.permit()) && self.running() && session.commit() {
                     self.send(Ev::Typed(Typed::Line(l)));
+                    crate::ime_ptt::record_diagnostic(t("文字已提交至当前会话", "Text submitted to current session").into());
                     self.ball.told(Front::Note(t("已提交","Submitted").into()));
                 } else {
                     session.cancel();
+                    crate::ime_ptt::record_diagnostic(t("会话已切换或忙碌，未提交", "Session changed or busy; not submitted").into());
                     self.ball.told(Front::Note(t("语音草稿已取消","Voice draft canceled").into()));
                 }
             }

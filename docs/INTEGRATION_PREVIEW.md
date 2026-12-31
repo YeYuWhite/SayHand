@@ -78,3 +78,10 @@ The native message test is synthetic, not a claim of WeChat IME compatibility.
 遥控器按住说、松开等待最终整理并自动发送，Esc 取消。请先用演示模式
 做短句测试。如果断连导致 F24 被动释放，Windows 不会告知释放原因；
 可能提交已有稳定文字，不能保证与真实物理松键完全等价。
+
+
+## WeType shortcut compatibility fix / 微信语音触发修复
+
+The held F-key still does not require any separate launcher or program integration. The EDIT now gets a short native message-pump turn after focus, then rechecks actual focus, held trigger and clear modifiers. Ctrl+left Win is sent in one Windows SendInput batch with the same EX mapping/low scan byte and ordinary zero extra data as the known-working RustMote input; release is a reverse batch of only accepted keys. The Settings card displays the latest local attempt status and timings, without draft content. A result of sent 2/2 is OS acceptance, **not confirmation that WeType started**. If the shortcut is held together with another function key, WeType's proprietary recognition may still differ; actual behavior requires a physical test. Keep F24 held for the duration, do not synthesize a premature release. Start in Demo; Escape cancels. No microphone, user text, or remote-model actions are exercised in CI.
+
+中文：修复版仅调整 SayHand 的 Ctrl+左 Win 事件与聚焦时序；其他按键映射、微信输入法、原版 RustMote 都无需改。设置首页「输入法按住说话」下的「最近一次」为本机短小诊断，能区分聚焦、送入数量及等待/失败；2/2 只代表 Windows 接收，真实微信识别请在演示模式手动短测。
