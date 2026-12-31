@@ -1,7 +1,7 @@
 name: SayHand Windows integration preview
 on:
   push:
-    branches: [fix/ime-ptt-wetype-shortcut]
+    branches: [fix/ime-ptt-exclusive-trigger]
   workflow_dispatch:
 permissions:
   contents: read
@@ -88,6 +88,10 @@ jobs:
         run: cargo test --locked -j 3 native_ime_ptt_editor_messages -- --ignored --test-threads=1
       - name: Native F24 OS registration and release contract (hosted runner only)
         run: python tools/ime_ptt_hotkey_smoke.py
+      - name: Production exclusive F24 hook route on hosted Windows
+        run: cargo test --locked -j 3 native_ime_ptt_production_hook_edges -- --ignored --test-threads=1
+      - name: Real isolated exclusive F24 and Ctrl+Win key contract
+        run: python tools/ime_ptt_exclusive_smoke.py
       - name: Build GUI and CLI with explicitly selected session execution
         run: cargo build --locked -j 3
       - name: Isolated real CLI smoke (fake local ASR, no external model or input)
@@ -125,6 +129,6 @@ jobs:
           Get-FileHash preview/sayhand.exe -Algorithm SHA256
       - uses: actions/upload-artifact@v4
         with:
-          name: SayHand-v0.3.0-IME-PTT-WeTypeFix-Windows-x64
+          name: SayHand-v0.3.0-IME-PTT-Exclusive-Windows-x64
           path: preview/
           retention-days: 7

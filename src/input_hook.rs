@@ -309,6 +309,12 @@ unsafe extern "system" fn key_proc(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
         let down = matches!(w.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
         // what we say in the user's name was dealt with when they pressed it
         let ours = injected && k.dwExtraInfo == crate::input::USERS;
+        // Only the opted-in, OS-reserved F13–F24 key is consumed, including
+        // injected events from a user's mapper, but never our own executor.
+        if !ours && matches!(w.0 as u32,WM_KEYDOWN|WM_SYSKEYDOWN|WM_KEYUP|WM_SYSKEYUP)
+            && crate::ime_ptt::hook_edge(k.vkCode as u16,down) {
+            return LRESULT(1);
+        }
         let (hide, tell) = STATE.with_borrow_mut(|s| {
             let (Some((core, sink)), false) = (s, ours) else { return (false, vec![]) };
             let (evs, hide, tell) = core.press((k.vkCode as u16, k.scanCode), down, injected, held(), Instant::now());
@@ -441,10 +447,12 @@ pub fn start(core: Core, generation: Arc<AtomicU64>, on: impl Fn(GuardEv) + Send
                 return;
             }
         };
+        crate::ime_ptt::hook_connected(true);
         if tx.send(Ok(GetCurrentThreadId())).is_ok() {
             // 0 is WM_QUIT; -1 is an error. Neither should keep the thread alive.
             while GetMessageW(&mut msg, None, 0, 0).0 > 0 {}
         }
+        crate::ime_ptt::hook_connected(false);
         // Unhook before releasing the callback state and terminating the thread.
         drop(mouse);
         drop(keys);
@@ -467,6 +475,70 @@ pub fn start(core: Core, generation: Arc<AtomicU64>, on: impl Fn(GuardEv) + Send
 mod tests {
     use super::*;
     use crate::keys::vk;
+
+    /// Runs the actual production key_proc/atomic ticket path on an isolated
+    /// GitHub Windows VM. Never inject test input on any user or self-hosted PC.
+    #[test]
+    #[ignore]
+    fn native_ime_ptt_production_hook_edges() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::*;
+        use windows::core::w;
+        for (k,v) in [("GITHUB_ACTIONS","true"),("RUNNER_ENVIRONMENT","github-hosted"),("RUNNER_OS","Windows"),("CI","true")] {
+            assert_eq!(std::env::var(k).ok().as_deref(),Some(v),"hosted CI only");
+        }
+        unsafe {
+            let module=GetModuleHandleW(None).unwrap();
+            // No text, model, microphone, or other application is involved.
+            let receiver=CreateWindowExW(WINDOW_EX_STYLE(0),w!("STATIC"),w!("SayHand PTT isolated receiver"),WINDOW_STYLE(0),0,0,0,0,Some(HWND_MESSAGE),None,Some(module.into()),None).unwrap();
+            let hook=InstalledHook(SetWindowsHookExW(WH_KEYBOARD_LL,Some(key_proc),Some(module.into()),0).unwrap());
+            crate::ime_ptt::configure_trigger(Some((0x87,receiver.0 as isize)));
+            crate::ime_ptt::hook_connected(true);
+            let worker=std::thread::spawn(|| {
+                let key=VK_F24; let scan=unsafe{ MapVirtualKeyW(u32::from(key.0),MAPVK_VK_TO_VSC_EX) };
+                let send=|up| {
+                    let mut flags=KEYBD_EVENT_FLAGS(0);
+                    if scan>255 { flags|=KEYEVENTF_EXTENDEDKEY; }
+                    if up { flags|=KEYEVENTF_KEYUP; }
+                    let input=INPUT{r#type:INPUT_KEYBOARD,Anonymous:INPUT_0{ki:KEYBDINPUT{wVk:key,wScan:(scan&255) as u16,dwFlags:flags,time:0,dwExtraInfo:0x5348_4633}}};
+                    unsafe {SendInput(&[input],std::mem::size_of::<INPUT>() as i32)}
+                };
+                let down=send(false);
+                std::thread::sleep(Duration::from_millis(250));
+                let held=unsafe{GetAsyncKeyState(i32::from(key.0))<0};
+                let up=if down==1 {send(true)} else {0};
+                std::thread::sleep(Duration::from_millis(100));
+                let clear=unsafe{GetAsyncKeyState(i32::from(key.0))>=0};
+                if down==1 && up==0 { let _=send(true); }
+                (down,held,up,clear)
+            });
+            let mut messages=Vec::new(); let mut session=None;
+            let deadline=Instant::now()+Duration::from_secs(3);
+            let mut m=MSG::default();
+            while Instant::now()<deadline {
+                while PeekMessageW(&mut m,None,0,0,PM_REMOVE).as_bool() {
+                    if m.hwnd==receiver && m.message==crate::tray::PTT_EDGE {
+                        messages.push((m.wParam.0,m.lParam.0));
+                        if m.lParam.0==1 { session=crate::ime_ptt::Session::start_trigger(0x87,m.wParam.0); }
+                    } else {let _=TranslateMessage(&m);DispatchMessageW(&m);}
+                }
+                if worker.is_finished() && messages.len()>=2 {break;}
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            // Verify before invalidating the same ticket; unwind never leaves
+            // the hook installed or a session running on this test thread.
+            let released=session.as_ref().and_then(|s|s.trigger_state());
+            crate::ime_ptt::configure_trigger(None);
+            crate::ime_ptt::hook_connected(false);
+            drop(hook); let _=DestroyWindow(receiver);
+            let (down,held,up,clear)=worker.join().unwrap();
+            drop(session);
+            assert_eq!(down,1); assert!(!held,"exclusive trigger must not remain in OS state");
+            assert_eq!(up,1); assert!(clear);
+            assert_eq!(messages.len(),2); assert_eq!(messages[0].1,1); assert_eq!(messages[1],(messages[0].0,0));
+            assert_eq!(released,Some(false));
+            println!("PASS: production key_proc consumed F24, same ticket down/up, OS state stayed clear");
+        }
+    }
 
     #[test]
     fn teardown_waits_for_the_thread_even_if_first_quit_post_fails() {

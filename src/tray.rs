@@ -19,6 +19,8 @@ const LOOK: u32 = WM_APP + 3;
 const LEAVE: u32 = WM_APP + 4;
 /// The ball was pressed with the right button.
 const BALL: u32 = WM_APP + 5;
+pub(crate) const PTT_EDGE: u32 = WM_APP + 6;
+pub(crate) const PTT_HOOK_CHANGED: u32 = WM_APP + 7;
 
 /// The icon was picked with the keyboard.
 const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
@@ -122,13 +124,15 @@ fn refresh_ptt_shortcut(h:HWND, app:&App) {
     let desired=cfg.as_ref().filter(|_|enabled && app.running() && !app.guiding()).and_then(|c|ptt_shortcut(&c.hotkeys));
     let old=IME_PTT_REGISTERED.get();
     if old!=desired {
+        crate::ime_ptt::configure_trigger(None);
         crate::ime_ptt::cancel_active();
         if old.is_some() { let _=unsafe {UnregisterHotKey(Some(h),IME_PTT_HOTKEY)}; IME_PTT_REGISTERED.set(None); }
         if let Some(k)=desired {
             if unsafe { RegisterHotKey(Some(h),IME_PTT_HOTKEY,MOD_NOREPEAT,u32::from(k)) }.is_ok() { IME_PTT_REGISTERED.set(Some(k)); }
         }
     }
-    app.ptt_binding(if !enabled {0} else if !app.running() || app.guiding() {1} else if IME_PTT_REGISTERED.get().is_some() {2} else {3});
+    crate::ime_ptt::configure_trigger(IME_PTT_REGISTERED.get().map(|k|(k,h.0 as isize)));
+    app.ptt_binding(if !enabled {0} else if !app.running() || app.guiding() || !crate::ime_ptt::hook_ready() {1} else if IME_PTT_REGISTERED.get().is_some() {2} else {3});
 }
 
 /// The icon of the program, so many pixels wide.
@@ -271,12 +275,17 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             if DRAFT_REGISTERED.get().is_some() && DRAFT_REGISTERED.get() == configured_shortcut(&app).ok().flatten() { app.open_draft(); }
         }
         WM_HOTKEY if w.0 == IME_PTT_HOTKEY as usize => {
-            if let Some(k)=IME_PTT_REGISTERED.get() {
-                if crate::ime_ptt::key_down(k) && !crate::ime_ptt::active() && let Some(s)=crate::ime_ptt::Session::start(k) {
+            // Reserve the key at OS level only. No fallback to a leaked hotkey.
+        }
+        PTT_EDGE => {
+            // Up is already recorded atomically by the hook before posting.
+            if l.0 == 1 && let Some(k)=IME_PTT_REGISTERED.get() {
+                if !crate::ime_ptt::active() && let Some(s)=crate::ime_ptt::Session::start_trigger(k,w.0) {
                     if !app.open_ptt_draft(s.clone()) { s.cancel(); app.ball.told(crate::ui::Front::Note(t("输入法草稿不可用：请确认空闲且快捷键已绑定", "IME draft unavailable: check idle state and binding").into())); }
                 }
             }
         }
+        PTT_HOOK_CHANGED => refresh_ptt_shortcut(h,&app),
         LOOK => { put(h, NIM_MODIFY, app.paused()); refresh_draft_shortcut(h, &app); refresh_ptt_shortcut(h,&app); }
         LEAVE => unsafe { PostQuitMessage(0) },
         // Windows shuts down and waits a few seconds for us
@@ -303,6 +312,7 @@ pub fn serve(app: Arc<App>) -> Result<()> {
         while GetMessageW(&mut m, None, 0, 0).as_bool() {
             DispatchMessageW(&m);
         }
+        crate::ime_ptt::configure_trigger(None);
         crate::ime_ptt::cancel_active();
         if IME_PTT_REGISTERED.take().is_some() { let _ = UnregisterHotKey(Some(h),IME_PTT_HOTKEY); }
         if DRAFT_REGISTERED.take().is_some() { let _ = UnregisterHotKey(Some(h), DRAFT_HOTKEY); }

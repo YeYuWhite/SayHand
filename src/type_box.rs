@@ -422,9 +422,16 @@ fn open_impl(at: (i32, i32), sizes: Sizes, font: f32, hint: &str, on: impl Fn(Sa
         let mut focus_ms = 0;
         let line = unsafe {
             if let Some(r) = &i.ptt {
-                if r.pending() && ptt_down(r.key) {
+                if r.pending() && ptt_down(r) {
                     let _ = SetForegroundWindow(hwnd);
                     if GetForegroundWindow() == hwnd { let _ = SetFocus(Some(i.edit)); }
+                    // The consumed trigger does not reach the normal Windows
+                    // hotkey queue. Reuse the ordinary text-box activation
+                    // attempt only for this still-held explicit user action;
+                    // it sends no mouse click/movement, and actual focus is
+                    // still required below. Never do this in isolated tests.
+                    #[cfg(not(test))]
+                    if r.pending() && ptt_down(r) && !ptt_focused(hwnd,i.edit) { focus(hwnd,i.edit); }
                 }
                 let focused = ptt_focused(hwnd, i.edit);
                 focus_ms=r.age().as_millis() as u64;
@@ -432,7 +439,7 @@ fn open_impl(at: (i32, i32), sizes: Sizes, font: f32, hint: &str, on: impl Fn(Sa
                 // Give the native EDIT message pump a short turn to process focus
                 // and IME context activation before sending the same batch as RustMote.
                 let reason = if !focused { Some(("聚焦失败","Focus failed")) }
-                    else if !ptt_down(r.key) { Some(("触发键已松开·需长按","Trigger released · hold key")) }
+                    else if !ptt_down(r) { Some(("触发键已松开·需长按","Trigger released · hold key")) }
                     else if !r.pending() { Some(("启动已取消","Start canceled")) }
                     else if SetTimer(Some(hwnd), PTT_TICK, 40, None) == 0 { Some(("计时器失败","Timer failed")) }
                     else { None };
@@ -515,10 +522,10 @@ unsafe fn focus(hwnd: HWND, edit: HWND) {
     }
 }
 
-fn ptt_down(key:u16) -> bool {
+fn ptt_down(session:&PttSession) -> bool {
     #[cfg(test)]
     if TEST_DESKTOP.get()!=0 { if let Some(v)=TEST_PTT_HELD.with_borrow(|h|h.clone()) { return v.load(Ordering::Acquire); } }
-    crate::ime_ptt::key_down(key)
+    session.trigger_state()==Some(true)
 }
 fn ptt_modifiers_clear() -> bool {
     #[cfg(test)]
@@ -533,16 +540,35 @@ fn ptt_focused(parent: HWND, edit: HWND) -> bool {
     unsafe { GetForegroundWindow() == parent && GetFocus() == edit }
 }
 
+enum StartFailure { Focus, Released, Modifiers, Send(usize) }
+fn start_injection(parent:isize,field:isize,editor_thread:u32,session:&PttSession)->Result<InjectedChord,StartFailure> {
+    let focused=|| unsafe {
+        let mut info=GUITHREADINFO {cbSize:std::mem::size_of::<GUITHREADINFO>() as u32,..Default::default()};
+        GetForegroundWindow()==HWND(parent as *mut _) &&
+            GetGUIThreadInfo(editor_thread,&mut info).is_ok() &&
+            info.hwndFocus==HWND(field as *mut _)
+    };
+    if !session.pending() || session.trigger_state()!=Some(true) {return Err(StartFailure::Released);}
+    if !focused(){return Err(StartFailure::Focus);}
+    if !crate::ime_ptt::modifiers_clear(){return Err(StartFailure::Modifiers);}
+    if !session.pending() || session.trigger_state()!=Some(true) {return Err(StartFailure::Released);}
+    if !focused(){return Err(StartFailure::Focus);}
+    InjectedChord::start(false).map_err(StartFailure::Send)
+}
+
 /// Until Enter or Esc is pressed, or the window is told to go. Enter together with Shift begins a new line.
 unsafe fn serve(edit: HWND, chord: &mut Option<InjectedChord>, focus_ms: u64) -> Option<String> {
     let mut m = MSG::default();
+    // The EDIT thread pumps messages while the dedicated worker sends down.
+    // Once returned, the small RAII chord guard still owns exactly the sent keys.
+    let mut pending_injection: Option<std::sync::mpsc::Receiver<Result<(InjectedChord,u64), StartFailure>>> = None;
     let mut settle = Settle::default();
     let mut waiting = false;
     let mut last_tick = std::time::Instant::now();
     unsafe {
         while GetMessageW(&mut m, None, 0, 0).0 > 0 {
             if let Some(i) = inner() && let Some(ptt) = &i.ptt {
-                if ptt.cancelled() { return None; }
+                if ptt.cancelled() || ptt.trigger_state().is_none() { ptt.cancel(); return None; }
                 if m.message == WM_TIMER && m.wParam.0 == PTT_TICK {
                     let h = HWND(WINDOW.load(Ordering::Relaxed) as *mut _);
                     // Only this EDIT's thread checks focus and snapshots. No external
@@ -550,8 +576,27 @@ unsafe fn serve(edit: HWND, chord: &mut Option<InjectedChord>, focus_ms: u64) ->
                     let focused = ptt_focused(h, edit);
                     let now = std::time::Instant::now();
                     if chord.is_none() && !ptt.ending() {
+                        let inject_ms;
+                        if let Some(rx)=&pending_injection {
+                            match rx.try_recv() {
+                                Ok(Ok((c,ms))) => { *chord=Some(c); inject_ms=ms; },
+                                Ok(Err(failure)) => {
+                                    let (zh,en,count)=match failure {
+                                        StartFailure::Focus => ("聚焦失败","Focus failed",None),
+                                        StartFailure::Released => ("触发键已松开·需长按","Trigger released · hold key",None),
+                                        StartFailure::Modifiers => ("修饰键占用","Modifier held",None),
+                                        StartFailure::Send(n) => ("快捷键送入失败","Shortcut send failed",Some(n)),
+                                    };
+                                    i.observe(|_| Some(DraftEvent::PttFailed(zh,en,ptt.age().as_millis() as u64,count)));
+                                    ptt.cancel();return None;
+                                }
+                                Err(std::sync::mpsc::TryRecvError::Empty) if focused && ptt.pending() && ptt_down(ptt) => continue,
+                                _ => { ptt.cancel();return None; }
+                            }
+                            pending_injection=None;
+                        } else {
                         let reason = if !focused { Some(("聚焦失败","Focus failed")) }
-                            else if !ptt_down(ptt.key) { Some(("触发键已松开·需长按","Trigger released · hold key")) }
+                            else if !ptt_down(ptt) { Some(("触发键已松开·需长按","Trigger released · hold key")) }
                             else if !ptt.pending() { Some(("启动已取消","Start canceled")) }
                             else if !ptt_modifiers_clear() { Some(("修饰键占用","Modifier held")) }
                             else if !ptt_focused(h,edit) { Some(("聚焦失败","Focus failed")) }
@@ -560,16 +605,23 @@ unsafe fn serve(edit: HWND, chord: &mut Option<InjectedChord>, focus_ms: u64) ->
                             i.observe(|_| Some(DraftEvent::PttFailed(zh,en,ptt.age().as_millis() as u64,None)));
                             ptt.cancel(); return None;
                         }
-                        match InjectedChord::start(cfg!(test)) {
-                            Ok(c) => *chord = Some(c),
-                            Err(count) => {
-                                i.observe(|_| Some(DraftEvent::PttFailed("快捷键送入失败","Shortcut send failed",ptt.age().as_millis() as u64,Some(count))));
-                                ptt.cancel(); return None;
-                            }
+                        let (tx,rx)=std::sync::mpsc::channel();
+                        let (parent,field,editor_thread)=(h.0 as isize,edit.0 as isize,GetCurrentThreadId());
+                        let session=ptt.clone();
+                        // Tests use the isolated EDIT's controllable focus/hold seam,
+                        // never SendInput. Production makes a fresh cross-thread check.
+                        let simulated=cfg!(test);
+                        if std::thread::Builder::new().spawn(move || {
+                            let outcome=if simulated { InjectedChord::start(true).map_err(StartFailure::Send) }
+                                else { start_injection(parent,field,editor_thread,&session) };
+                            let _=tx.send(outcome.map(|guard|(guard,session.age().as_millis() as u64))); // dropped receiver releases any owned chord
+                        }).is_err() { ptt.cancel();return None; }
+                        pending_injection=Some(rx);
+                        if SetTimer(Some(h),PTT_TICK,20,None)==0 { ptt.cancel();return None; }
+                        continue;
                         }
-                        let inject_ms=ptt.age().as_millis() as u64;
                         let still_focused=ptt_focused(h,edit);
-                        if !ptt.ready(h.0 as usize,still_focused) || SetTimer(Some(h),PTT_TICK,20,None)==0 {
+                        if !ptt_down(ptt) || !ptt.ready(h.0 as usize,still_focused) || SetTimer(Some(h),PTT_TICK,20,None)==0 {
                             let (zh,en)=if !still_focused { ("发键后失焦","Focus lost after send") } else { ("发键后取消","Canceled after send") };
                             i.observe(|_| Some(DraftEvent::PttFailed(zh,en,inject_ms,Some(2))));
                             ptt.cancel(); return None;
@@ -587,7 +639,8 @@ unsafe fn serve(edit: HWND, chord: &mut Option<InjectedChord>, focus_ms: u64) ->
                         ptt.cancel(); return None;
                     }
                     last_tick = now;
-                    if !ptt.ending() && !ptt_down(ptt.key) {
+                    if !ptt.ending() && !ptt_down(ptt) {
+                        if ptt.trigger_state().is_none() { ptt.cancel(); return None; }
                         // A release transitions once; zero return after cancellation
                         // never creates another release or submit. Real focus was checked above.
                         if !chord.as_mut().is_some_and(|c| c.release()) || !ptt.end() { ptt.cancel(); return None; }
@@ -616,7 +669,7 @@ unsafe fn serve(edit: HWND, chord: &mut Option<InjectedChord>, focus_ms: u64) ->
                 #[cfg(test)]
                 let ctrl = ctrl || m.lParam.0 == TEST_CTRL_ENTER;
                 match VIRTUAL_KEY(m.wParam.0 as u16) {
-                    VK_ESCAPE => return None,
+                    VK_ESCAPE => { if let Some(i)=inner() && let Some(s)=&i.ptt {s.cancel();} return None; },
                     VK_RETURN if !inner().is_some_and(|i| i.ptt.is_some()) && submit_key(inner().is_some_and(|i| i.persistent.get()), ctrl, GetKeyState(VK_SHIFT.0 as i32) < 0, COMPOSES.get()) => {
                         let line = text(edit).trim().to_string();
                         if !line.is_empty() {

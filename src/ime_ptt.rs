@@ -1,5 +1,5 @@
 //! Local input-method hold lifecycle. No socket, network, audio or keyboard log.
-use std::{sync::{Arc, Mutex, Weak, atomic::{AtomicBool,AtomicU8,AtomicUsize,Ordering}},time::{Duration,Instant}};
+use std::{sync::{Arc, Mutex, Weak, atomic::{AtomicBool,AtomicU8,AtomicUsize,AtomicU64,AtomicIsize,Ordering}},time::{Duration,Instant}};
 const PENDING: u8 = 0;
 const READY: u8 = 1;
 const ENDING: u8 = 2;
@@ -18,6 +18,84 @@ pub(crate) fn record_diagnostic(status: String) { *LAST_DIAGNOSTIC.lock().unwrap
 pub(crate) fn last_diagnostic() -> Option<String> { LAST_DIAGNOSTIC.lock().unwrap().clone() }
 
 
+// Only the already-installed keyboard hook feeds these dedicated F-key edges.
+// No general keyboard data is retained. A registration change or hook restart
+// invalidates the ticket, but the consumed down retains its matching up.
+// Packed atomics keep the existing low-level callback free of locks.
+// key and captured are F13..F24 indices (0 means absent); bits 10+ are ticket.
+// The captured key survives invalidation until its actual up arrives.
+const KEY_MASK:u64=15;
+const CAP_MASK:u64=15<<4;
+const READY_BIT:u64=1<<8;
+const VALID_BIT:u64=1<<9;
+const HELD_BIT:u64=1<<10;
+const TICKET_SHIFT:u32=11;
+static TRIGGER_WORD:AtomicU64=AtomicU64::new(0);
+static TRIGGER_HWND:AtomicIsize=AtomicIsize::new(0);
+fn index(key:u16)->u64 { if (0x7C..=0x87).contains(&key){u64::from(key-0x7C+1)}else{0} }
+fn trigger_config(word:u64,key:u64)->u64 {
+    if word&KEY_MASK==key {word}else{(word&!(KEY_MASK|VALID_BIT|HELD_BIT))|key}
+}
+fn trigger_connection(word:u64,ready:bool)->u64 {
+    if (word&READY_BIT!=0)==ready {word}else{(word&!(READY_BIT|VALID_BIT|HELD_BIT))|if ready{READY_BIT}else{0}}
+}
+fn trigger_edge(word:u64,key:u64,down:bool)->(u64,bool,Option<(usize,bool)>) {
+    if key==0{return(word,false,None);}
+    let captured=(word&CAP_MASK)>>4;
+    if captured!=0 {
+        if key!=captured{return(word,false,None);}
+        if down{return(word,true,None);}
+        let next=word&!(CAP_MASK|HELD_BIT);
+        let event=(word&VALID_BIT!=0).then_some(((word>>TICKET_SHIFT) as usize,false));
+        return(next,true,event);
+    }
+    if word&READY_BIT==0 || word&KEY_MASK!=key || !down{return(word,false,None);}
+    let ticket=((word>>TICKET_SHIFT)+1)&((1u64<<(64-TICKET_SHIFT))-1);
+    let ticket=ticket.max(1);
+    let next=(word&(KEY_MASK|READY_BIT))|(key<<4)|VALID_BIT|HELD_BIT|(ticket<<TICKET_SHIFT);
+    (next,true,Some((ticket as usize,true)))
+}
+fn trigger_state(ticket:usize)->Option<bool>{
+    let w=TRIGGER_WORD.load(Ordering::Acquire);
+    (w&(READY_BIT|VALID_BIT)==(READY_BIT|VALID_BIT) && (w>>TICKET_SHIFT) as usize==ticket).then_some(w&HELD_BIT!=0)
+}
+pub(crate) fn configure_trigger(binding:Option<(u16,isize)>) {
+    let (key,h)=binding.unwrap_or((0,0));
+    TRIGGER_HWND.store(h,Ordering::Release);
+    let _=TRIGGER_WORD.fetch_update(Ordering::AcqRel,Ordering::Acquire,|w|Some(trigger_config(w,index(key))));
+}
+pub(crate) fn hook_ready()->bool {TRIGGER_WORD.load(Ordering::Acquire)&READY_BIT!=0}
+#[cfg(windows)]
+pub(crate) fn hook_connected(ready:bool) {
+    use windows::Win32::Foundation::{HWND,WPARAM,LPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+    let _=TRIGGER_WORD.fetch_update(Ordering::AcqRel,Ordering::Acquire,|w|Some(trigger_connection(w,ready)));
+    if !ready { cancel_active(); }
+    let h=TRIGGER_HWND.load(Ordering::Acquire);
+    if h!=0 {
+        let _=unsafe{PostMessageW(Some(HWND(h as *mut _)),crate::tray::PTT_HOOK_CHANGED,WPARAM(0),LPARAM(0))};
+    }
+}
+#[cfg(windows)]
+pub(crate) fn hook_edge(key:u16,down:bool)->bool {
+    use windows::Win32::Foundation::{HWND,WPARAM,LPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+    let key=index(key);
+    if key==0 {return false;}
+    let (hide,event)=loop {
+        let w=TRIGGER_WORD.load(Ordering::Acquire);
+        let (next,hide,event)=trigger_edge(w,key,down);
+        if next==w || TRIGGER_WORD.compare_exchange_weak(w,next,Ordering::AcqRel,Ordering::Acquire).is_ok(){break(hide,event);}
+    };
+    if let Some((ticket,down))=event {
+        let h=TRIGGER_HWND.load(Ordering::Acquire);
+        if h==0 || unsafe{PostMessageW(Some(HWND(h as *mut _)),crate::tray::PTT_EDGE,WPARAM(ticket),LPARAM(down as isize))}.is_err() {
+            let _=TRIGGER_WORD.fetch_update(Ordering::AcqRel,Ordering::Acquire,|w|((w>>TICKET_SHIFT) as usize==ticket).then_some(w&!(VALID_BIT|HELD_BIT)));
+        }
+    }
+    hide
+}
+
 pub fn active() -> bool { ACTIVE.load(Ordering::Acquire) != 0 }
 pub fn cancel_active() {
     let current=ACTIVE_SESSION.lock().unwrap().clone();
@@ -32,6 +110,7 @@ pub fn key_number(name:&str)->Option<u16> {
 pub struct Session {
     id: usize,
     pub key: u16,
+    ticket: Option<usize>,
     phase: AtomicU8,
     hwnd: AtomicUsize,
     born: Instant,
@@ -41,16 +120,28 @@ impl PartialEq for Session {
     fn eq(&self, that: &Self) -> bool { self.id == that.id }
 }
 impl Session {
-    pub fn new(key: u16) -> Arc<Self> { Arc::new(Self { id: NEXT.fetch_add(1, Ordering::Relaxed), key, phase: AtomicU8::new(PENDING), hwnd: AtomicUsize::new(0), born: Instant::now(), runner: Mutex::new(None) }) }
+    pub fn new(key: u16) -> Arc<Self> { Self::with_ticket(key,None) }
+    fn with_ticket(key:u16,ticket:Option<usize>)->Arc<Self> { Arc::new(Self { id: NEXT.fetch_add(1, Ordering::Relaxed), key, ticket, phase: AtomicU8::new(PENDING), hwnd: AtomicUsize::new(0), born: Instant::now(), runner: Mutex::new(None) }) }
     pub fn start(key: u16) -> Option<Arc<Self>> {
-        let session=Self::new(key);
+        Self::start_session(Self::new(key))
+    }
+    pub fn start_trigger(key:u16,ticket:usize)->Option<Arc<Self>> {
+        let session=Self::with_ticket(key,Some(ticket));
+        if session.trigger_state()!=Some(true) {return None;}
+        Self::start_session(session)
+    }
+    pub fn trigger_state(&self)->Option<bool> {
+        self.ticket.map_or(Some(true),|ticket|trigger_state(ticket))
+    }
+    fn valid(&self)->bool { self.trigger_state().is_some() }
+    fn start_session(session:Arc<Self>)->Option<Arc<Self>> {
         let mut active=ACTIVE_SESSION.lock().unwrap();
         ACTIVE.compare_exchange(0,session.id,Ordering::AcqRel,Ordering::Acquire).ok()?;
         *active=Some(Arc::downgrade(&session));
         Some(session)
     }
     pub fn age(&self) -> Duration { self.born.elapsed() }
-    pub fn pending(&self) -> bool { self.phase.load(Ordering::Acquire) == PENDING && self.born.elapsed() < ACK_LIMIT }
+    pub fn pending(&self) -> bool { self.valid() && self.phase.load(Ordering::Acquire) == PENDING && self.born.elapsed() < ACK_LIMIT }
     pub fn ready(&self, hwnd: usize, focused: bool) -> bool {
         if !focused || hwnd == 0 || !self.pending() { self.cancel(); return false; }
         self.hwnd.store(hwnd, Ordering::Release);
@@ -66,8 +157,8 @@ impl Session {
     pub fn cancel(&self) {
         let _ = self.phase.fetch_update(Ordering::AcqRel, Ordering::Acquire, |p| if matches!(p, DONE | CANCELED) { None } else { Some(CANCELED) });
     }
-    pub fn claim(&self) -> bool { self.phase.compare_exchange(ENDING, COMMITTING, Ordering::AcqRel, Ordering::Acquire).is_ok() }
-    pub fn commit(&self) -> bool { self.phase.compare_exchange(COMMITTING, DONE, Ordering::AcqRel, Ordering::Acquire).is_ok() }
+    pub fn claim(&self) -> bool { self.valid() && self.phase.compare_exchange(ENDING, COMMITTING, Ordering::AcqRel, Ordering::Acquire).is_ok() }
+    pub fn commit(&self) -> bool { self.valid() && self.phase.compare_exchange(COMMITTING, DONE, Ordering::AcqRel, Ordering::Acquire).is_ok() }
 }
 
 #[derive(Default)]
@@ -130,7 +221,7 @@ impl Chord {
     }
 }
 
-/// A selected F-key's high bit; never poll unrelated non-modifier keys.
+/// Only used to check physical modifiers, never the consumed trigger key.
 #[cfg(windows)]
 pub fn key_down(key:u16) -> bool {
     unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(key as i32) < 0 }
@@ -184,6 +275,30 @@ impl Drop for InjectedChord {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn ime_ptt_exclusive_trigger_edges() {
+        let key=index(0x87);
+        let mut w=trigger_config(0,key);
+        assert_eq!(trigger_edge(w,key,true),(w,false,None));
+        w=trigger_connection(w,true);
+        assert_eq!(trigger_edge(w,index(0x86),true),(w,false,None));
+        let (next,hide,event)=trigger_edge(w,key,true); assert!(hide);w=next;
+        let (first,true)=event.unwrap() else {panic!("down")};
+        assert_eq!(trigger_edge(w,key,true),(w,true,None));
+        let (next,hide,event)=trigger_edge(w,key,false);assert!(hide);w=next;
+        assert_eq!(event,Some((first,false)));
+        let (next,_,event)=trigger_edge(w,key,true);w=next;
+        assert_ne!(event.unwrap().0,first);
+        w=trigger_config(w,0); assert_eq!(w&VALID_BIT,0);
+        w=trigger_config(w,key);
+        assert_eq!(trigger_edge(w,key,true),(w,true,None));
+        let (next,true,None)=trigger_edge(w,key,false) else {panic!("old release")};w=next;
+        let (next,_,event)=trigger_edge(w,key,true);w=next;assert!(event.is_some());
+        w=trigger_connection(w,false);assert_eq!(w&VALID_BIT,0);
+        w=trigger_connection(w,true);
+        assert_eq!(trigger_edge(w,key,true),(w,true,None));
+        let (next,true,None)=trigger_edge(w,key,false) else {panic!("old release")};w=next;
+        assert_eq!(trigger_edge(w,key,false),(w,false,None));
+    }
     #[test] fn ime_ptt_partial_down_cleanup_is_reverse_owned_only() {
         let mut c=Chord::default(); let mut seen=Vec::new();
         assert_eq!(c.press(|keys| {seen.push(keys.to_vec()); 1}),1);
